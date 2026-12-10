@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.thermal.daemon</string>
+    <key>Program</key>
+    <string>/Library/PrivilegedHelperTools/local.thermal.daemon</string>
+    <key>MachServices</key>
+    <dict>
+        <key>local.thermal.daemon</key>
+        <true/>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- Restarted if it crashes; on start it first hands every fan back to macOS. -->
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/Thermal/thermald.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Thermal/thermald.log</string>
+</dict>
+</plist>

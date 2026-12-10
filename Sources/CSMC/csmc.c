@@ -1,5 +1,7 @@
 #include "csmc.h"
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 // ---------------------------------------------------------------------------
@@ -105,6 +107,24 @@ CSMCStatus csmc_key_at_index(io_connect_t conn, uint32_t index, uint32_t *key) {
     return s;
 }
 
+void csmc_read_flt_batch(io_connect_t conn, const uint32_t *keys, int n, double *values) {
+    SMCKeyData in, out;
+    for (int i = 0; i < n; i++) {
+        memset(&in, 0, sizeof(in));
+        in.key = keys[i];
+        in.keyInfo.dataSize = 4;
+        in.data8 = kSMCCmdReadBytes;
+        CSMCStatus s = call(conn, &in, &out);
+        if (s.kr == KERN_SUCCESS && s.smcResult == 0) {
+            float f;
+            memcpy(&f, out.bytes, 4); // Apple Silicon is little-endian, as is 'flt '
+            values[i] = f;
+        } else {
+            values[i] = __builtin_nan("");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // IOHIDEventSystem thermal sensors (private but long-stable API, used by
 // powermetrics-style tools). Exported from IOKit.framework.
@@ -124,9 +144,22 @@ extern double IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
 #define kIOHIDEventTypeTemperature 15
 #define IOHIDEventFieldBase(type) ((type) << 16)
 
-int csmc_hid_temperatures(CSMCHIDTemp *out, int max) {
-    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-    if (!client) return -1;
+static IOHIDEventSystemClientRef g_client = NULL;
+static CFArrayRef g_services = NULL;
+static CSMCHIDTemp *g_names = NULL; // cached names; celsius unused
+static CFIndex g_count = 0;
+
+void csmc_hid_reset(void) {
+    if (g_services) CFRelease(g_services);
+    if (g_client) CFRelease(g_client);
+    free(g_names);
+    g_services = NULL; g_client = NULL; g_names = NULL; g_count = 0;
+}
+
+static int hid_open(void) {
+    if (g_client) return 0;
+    g_client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (!g_client) return -1;
 
     int page = 0xff00, usage = 5; // AppleVendor / TemperatureSensor
     CFNumberRef p = CFNumberCreate(NULL, kCFNumberIntType, &page);
@@ -135,30 +168,35 @@ int csmc_hid_temperatures(CSMCHIDTemp *out, int max) {
     const void *vals[] = { p, u };
     CFDictionaryRef match = CFDictionaryCreate(NULL, keys, vals, 2,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    IOHIDEventSystemClientSetMatching(client, match);
+    IOHIDEventSystemClientSetMatching(g_client, match);
+    CFRelease(match); CFRelease(p); CFRelease(u);
 
-    int n = 0;
-    CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
-    if (services) {
-        CFIndex count = CFArrayGetCount(services);
-        for (CFIndex i = 0; i < count && n < max; i++) {
-            IOHIDServiceClientRef sc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
-            IOHIDEventRef ev = IOHIDServiceClientCopyEvent(sc, kIOHIDEventTypeTemperature, 0, 0);
-            if (!ev) continue;
-            out[n].celsius = IOHIDEventGetFloatValue(ev, IOHIDEventFieldBase(kIOHIDEventTypeTemperature));
-            CFRelease(ev);
-
-            out[n].name[0] = 0;
-            CFTypeRef name = IOHIDServiceClientCopyProperty(sc, CFSTR("Product"));
-            if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
-                CFStringGetCString((CFStringRef)name, out[n].name, sizeof(out[n].name), kCFStringEncodingUTF8);
-            }
-            if (name) CFRelease(name);
-            if (!out[n].name[0]) strcpy(out[n].name, "?");
-            n++;
+    g_services = IOHIDEventSystemClientCopyServices(g_client);
+    g_count = g_services ? CFArrayGetCount(g_services) : 0;
+    g_names = calloc(g_count > 0 ? g_count : 1, sizeof(CSMCHIDTemp));
+    for (CFIndex i = 0; i < g_count; i++) {
+        IOHIDServiceClientRef sc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(g_services, i);
+        CFTypeRef name = IOHIDServiceClientCopyProperty(sc, CFSTR("Product"));
+        if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)name, g_names[i].name, sizeof(g_names[i].name), kCFStringEncodingUTF8);
         }
-        CFRelease(services);
+        if (name) CFRelease(name);
+        if (!g_names[i].name[0]) strcpy(g_names[i].name, "?");
     }
-    CFRelease(match); CFRelease(p); CFRelease(u); CFRelease(client);
+    return 0;
+}
+
+int csmc_hid_temperatures(CSMCHIDTemp *out, int max) {
+    if (hid_open() != 0) return -1;
+    int n = 0;
+    for (CFIndex i = 0; i < g_count && n < max; i++) {
+        IOHIDServiceClientRef sc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(g_services, i);
+        IOHIDEventRef ev = IOHIDServiceClientCopyEvent(sc, kIOHIDEventTypeTemperature, 0, 0);
+        if (!ev) continue;
+        out[n] = g_names[i];
+        out[n].celsius = IOHIDEventGetFloatValue(ev, IOHIDEventFieldBase(kIOHIDEventTypeTemperature));
+        CFRelease(ev);
+        n++;
+    }
     return n;
 }

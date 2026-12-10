@@ -25,6 +25,10 @@ CSMCStatus csmc_read(io_connect_t conn, uint32_t key, const CSMCKeyInfo *info, u
 CSMCStatus csmc_write(io_connect_t conn, uint32_t key, const uint8_t *bytes, uint32_t size);
 CSMCStatus csmc_key_at_index(io_connect_t conn, uint32_t index, uint32_t *key);
 
+/// Reads `n` keys of type 'flt ' (4-byte little-endian float) in one go, without any
+/// allocation. `values[i]` is NAN when a read fails.
+void csmc_read_flt_batch(io_connect_t conn, const uint32_t *keys, int n, double *values);
+
 /// One thermal sensor from the IOHIDEventSystem (Apple Silicon die/PMU sensors).
 typedef struct {
     char name[64];
@@ -32,4 +36,10 @@ typedef struct {
 } CSMCHIDTemp;
 
 /// Fills up to `max` entries; returns the count, or -1 if the HID client could not be created.
+/// The HID client, its service list and the service names are created once and cached
+/// (creating them costs ~85 ms); only the temperature events are read per call.
+/// Not thread-safe.
 int csmc_hid_temperatures(CSMCHIDTemp *out, int max);
+
+/// Drops the cached HID client (e.g. after wake, if sensors changed).
+void csmc_hid_reset(void);

@@ -166,6 +166,16 @@ public final class SMC {
         try write(key, bytes: bytes)
     }
 
+    /// Batch-reads 'flt ' keys with no per-key allocation. NaN marks a failed read.
+    public func readFloats(_ codes: [UInt32], into values: inout [Double]) {
+        precondition(values.count >= codes.count)
+        codes.withUnsafeBufferPointer { k in
+            values.withUnsafeMutableBufferPointer { v in
+                csmc_read_flt_batch(conn, k.baseAddress, Int32(codes.count), v.baseAddress)
+            }
+        }
+    }
+
     public func keyCount() throws -> Int { Int(try readDouble("#KEY")) }
 
     public func key(at index: Int) throws -> String {

@@ -2,18 +2,33 @@
 import PackageDescription
 
 let package = Package(
-    name: "Draft",
+    name: "Thermal",
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "SMCKit", targets: ["SMCKit"]),
+        .library(name: "ThermalCore", targets: ["ThermalCore"]),
+        .executable(name: "thermald", targets: ["thermald"]),
         .executable(name: "fanctl", targets: ["fanctl"]),
     ],
     targets: [
+        // C shim for the AppleSMC user client and IOHIDEventSystem thermal sensors.
         .target(
             name: "CSMC",
             linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]
         ),
-        .target(name: "SMCKit", dependencies: ["CSMC"]),
-        .executableTarget(name: "fanctl", dependencies: ["SMCKit"]),
+        .target(name: "SMCKit", dependencies: ["CSMC", "ThermalCore"]),
+        // Pure model and control logic: no I/O, fully unit-tested.
+        .target(name: "ThermalCore"),
+        .executableTarget(
+            name: "thermald",
+            dependencies: ["SMCKit", "ThermalCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .executableTarget(
+            name: "fanctl",
+            dependencies: ["SMCKit", "ThermalCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(name: "ThermalCoreTests", dependencies: ["ThermalCore"]),
     ]
 )

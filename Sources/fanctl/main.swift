@@ -1,244 +1,184 @@
 import Foundation
 import SMCKit
-
-// Phase 0 diagnostic CLI: inspect the SMC and prove the fan write sequence.
-
-nonisolated(unsafe) var interrupted: sig_atomic_t = 0
+import ThermalCore
 
 func usage() -> Never {
     print("""
-    fanctl: Phase 0 SMC diagnostics
+    fanctl: control Thermal's fan daemon
 
-      fanctl fans                     List fans and their keys
-      fanctl temps [--all]            Temperatures (SMC T* keys + HID sensors)
-      fanctl keys [PREFIX]            Dump SMC keys (type, size, value)
-      fanctl read KEY                 Read one key
-      fanctl write KEY VALUE          Write a numeric value (root)
-      fanctl test FAN RPM [SECONDS] [--unlock]
-                                      Set FAN to RPM for SECONDS (default 10), then restore auto (root)
-      fanctl auto                     Return all fans to automatic: mode 0, target 0, Ftst 0 (root)
+      fanctl [status] [--json]          Fans, temperatures, active profile and why (--json: all sensors)
+      fanctl watch                      Live status, refreshed every second
+      fanctl profiles                   List profiles and modifiers
+      fanctl profile ID                 Switch the base profile (apple, silent, balanced, performance, max)
+      fanctl set FAN|all MODE           Pin fans: auto | 55% | 3000rpm | clear
+      fanctl boost [DURATION|off]       Max fans for a while (default 10m), e.g. 90s, 15m, 1h
+      fanctl mod ID on [DURATION] | off Switch a modifier (e.g. build), stacked on the profile
+      fanctl config get | set FILE      Read or replace the daemon's JSON config
+      fanctl sensors                    Named sensors and group summary (direct, no daemon)
+      fanctl diag …                     Low-level SMC diagnostics (see `fanctl diag`)
+
+    Workflow example:  fanctl mod build on && cargo build --release; fanctl mod build off
     """)
     exit(2)
 }
 
-func fmt(_ d: Double?, _ digits: Int = 1) -> String {
-    guard let d else { return "-" }
-    return String(format: "%.\(digits)f", d)
+func fail(_ error: Any) -> Never {
+    fputs("fanctl: \(error)\n", stderr)
+    exit(1)
 }
 
-func requireRoot() {
-    guard geteuid() == 0 else {
-        fputs("This command needs root: run it with sudo.\n", stderr)
-        exit(1)
-    }
+func parseDuration(_ s: String) -> Double? {
+    let units: [Character: Double] = ["s": 1, "m": 60, "h": 3600]
+    if let unit = s.last, let mult = units[unit], let n = Double(s.dropLast()) { return n * mult }
+    return Double(s).map { $0 * 60 } // bare number = minutes
 }
 
-func fanCount(_ smc: SMC) -> Int { Int((try? smc.readDouble("FNum")) ?? 0) }
+func formatDuration(_ s: Double) -> String {
+    s >= 3600 ? String(format: "%dh%02dm", Int(s) / 3600, Int(s) % 3600 / 60)
+        : s >= 60 ? String(format: "%dm%02ds", Int(s) / 60, Int(s) % 60) : "\(Int(s))s"
+}
 
-func cmdFans(_ smc: SMC) {
-    let n = fanCount(smc)
-    print("FNum = \(n)")
-    for key in ["Ftst", "FS! "] where smc.exists(key) {
-        let v = try? smc.read(key)
-        print("\(key) = \(fmt(v?.doubleValue, 0)) [\(v?.info.type ?? "?")]")
+func printStatus(_ st: ThermalStatus) {
+    print("Profile: \(st.profileName)    \(st.reason)")
+    for m in st.modifiers {
+        print("  ⊕ \(m.name) — \(m.phase)\(m.remaining.map { ", \(formatDuration($0)) left" } ?? "")")
     }
-    for i in 0..<n {
-        print("\nFan \(i)")
-        for suffix in ["Ac", "Tg", "Mn", "Mx", "Md", "Sf", "ID"] {
-            let key = "F\(i)\(suffix)"
-            guard smc.exists(key) else { continue }
-            do {
-                let v = try smc.read(key)
-                print("  \(key) = \(fmt(v.doubleValue).padding(toLength: 9, withPad: " ", startingAt: 0)) [\(v.info.type), \(v.info.size)B, attr 0x\(String(v.info.attributes, radix: 16))]  \(v.hex)")
-            } catch { print("  \(key): \(error)") }
+    print("")
+    for f in st.fans {
+        let pct = f.maxRPM > f.minRPM ? max(0, (f.actualRPM - f.minRPM) / (f.maxRPM - f.minRPM) * 100) : 0
+        let bar = String(repeating: "█", count: Int(pct / 5)) + String(repeating: "·", count: 20 - Int(pct / 5))
+        let target = f.targetRPM.map { " → \(Int($0))" } ?? ""
+        print("  " + f.name.padding(toLength: 6, withPad: " ", startingAt: 0) + String(format: "%5d RPM", Int(f.actualRPM)) + target.padding(toLength: 8, withPad: " ", startingAt: 0) + "  \(bar)  [\(f.control)] \(f.source)")
+    }
+    print("")
+    let order = ["cpu.p", "cpu.e", "gpu", "soc", "die", "memory", "storage", "battery"]
+    for g in order {
+        guard let s = st.groups[g] else { continue }
+        print("  " + (SensorCatalog.groupNames[g] ?? g).padding(toLength: 24, withPad: " ", startingAt: 0) + String(format: "max %5.1f °C   mean %5.1f °C   (%d sensors)", s.max, s.mean, s.count))
+    }
+    if let h = st.hotspot { print(String(format: "\n  Hotspot (curves & safety): %.1f °C", h)) }
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+let cmd = args.first ?? "status"
+let rest = Array(args.dropFirst())
+
+do {
+    switch cmd {
+    case "status":
+        let st = try DaemonClient.status(detail: rest.contains("--json"))
+        if rest.contains("--json") {
+            print(String(decoding: try ThermalJSON.encoder(pretty: true).encode(st), as: UTF8.self))
+        } else {
+            printStatus(st)
         }
-    }
-}
 
-func cmdTemps(_ smc: SMC, all: Bool) {
-    print("SMC temperature keys:")
-    let keys = (try? smc.allKeys()) ?? []
-    var shown = 0
-    for k in keys where k.hasPrefix("T") {
-        guard let v = try? smc.read(k), let d = v.doubleValue else { continue }
-        guard all || (d > 5 && d < 130) else { continue }
-        print("  \(k)  \(fmt(d))°C  [\(v.info.type)]")
-        shown += 1
-    }
-    print("  (\(shown) shown of \(keys.filter { $0.hasPrefix("T") }.count) T* keys)")
-
-    print("\nHID thermal sensors:")
-    let hid = HIDThermal.read().sorted { $0.name < $1.name }
-    for t in hid { print("  \(t.name.padding(toLength: 28, withPad: " ", startingAt: 0)) \(fmt(t.celsius))°C") }
-    if hid.isEmpty { print("  (none)") }
-}
-
-func cmdKeys(_ smc: SMC, prefix: String?) {
-    let keys = (try? smc.allKeys()) ?? []
-    print("#KEY = \(keys.count)")
-    for k in keys where prefix == nil || k.hasPrefix(prefix!) {
-        do {
-            let v = try smc.read(k)
-            print("\(k)  [\(v.info.type)] \(v.info.size)B  \(fmt(v.doubleValue, 2).padding(toLength: 12, withPad: " ", startingAt: 0)) \(v.hex)")
-        } catch { print("\(k)  \(error)") }
-    }
-}
-
-/// Mode key for a fan: M5+ uses lowercase `F{n}md`, M1–M4 use `F{n}Md`.
-func modeKey(_ smc: SMC, _ fan: Int) -> String {
-    smc.exists("F\(fan)md") ? "F\(fan)md" : "F\(fan)Md"
-}
-
-func sleepInterruptibly(_ seconds: Double) {
-    var left = Int(seconds * 10)
-    while left > 0 && interrupted == 0 { usleep(100_000); left -= 1 }
-}
-
-/// Puts `fan` into manual mode, following the community-established sequence
-/// (exelban/stats `unlockFanControl`, agoodkind/macos-smc-fan research):
-///   1. Write mode = 1 directly (M1/M5 accept this; M3/M4 return 0x82 while in system mode 3).
-///   2. Otherwise write Ftst = 1, wait ~3 s for thermalmonitord to yield,
-///      then retry mode = 1 every 100 ms for up to 30 s.
-/// Returns true if Ftst was set (so the caller must clear it on restore).
-func enterManual(_ smc: SMC, fan: Int, forceUnlock: Bool) throws -> Bool {
-    let md = modeKey(smc, fan)
-
-    func tryMode() -> Error? {
-        do {
-            try smc.write(md, value: 1)
-            return (try smc.readDouble(md)) == 1 ? nil : SMCError.smc(key: md, result: 0xFE)
-        } catch { return error }
-    }
-
-    if !forceUnlock {
-        guard let err = tryMode() else { print("  direct write \(md)=1 accepted (no unlock needed)"); return false }
-        print("  direct write \(md)=1 rejected: \(err)")
-    }
-    guard smc.exists("Ftst") else {
-        throw SMCError.smc(key: "Ftst", result: 0x84)
-    }
-    print("  writing Ftst = 1 (unlock), waiting 3 s for thermalmonitord to yield…")
-    try smc.write("Ftst", value: 1)
-    let t0 = Date()
-    sleepInterruptibly(3)
-
-    var lastError: Error?
-    for attempt in 1...300 where interrupted == 0 {
-        guard let err = tryMode() else {
-            print(String(format: "  %@=1 accepted on attempt %d, %.1f s after unlock", md, attempt, Date().timeIntervalSince(t0)))
-            return true
+    case "watch":
+        while true {
+            let st = try DaemonClient.status()
+            print("\u{1B}[2J\u{1B}[H", terminator: "")
+            printStatus(st)
+            print("\n  (Ctrl-C to quit)")
+            Thread.sleep(forTimeInterval: 1)
         }
-        if attempt == 1 || attempt % 10 == 0 { print("  attempt \(attempt): \(err)") }
-        lastError = err
-        usleep(100_000)
-    }
-    // Set Ftst but never got manual mode: tell the caller to clear it.
-    print("  giving up: \(lastError.map { "\($0)" } ?? "interrupted")")
-    try? smc.write("Ftst", value: 0)
-    throw lastError ?? SMCError.smc(key: md, result: 0xFF)
-}
 
-/// Hands fans back to macOS: mode 0 and target 0 per fan, then Ftst = 0.
-/// thermalmonitord then reclaims the fan itself, so the mode reads 3 again shortly after.
-/// (Mode 3 is a state the firmware reports, not a value we write.)
-func restoreAuto(_ smc: SMC, fans: [Int], clearFtst: Bool) {
-    for i in fans {
-        let md = modeKey(smc, i)
-        do { try smc.write(md, value: 0); print("  \(md) = 0") }
-        catch { print("  \(md) restore failed: \(error)") }
-        do { try smc.write("F\(i)Tg", value: 0); print("  F\(i)Tg = 0") }
-        catch { print("  F\(i)Tg reset failed: \(error)") }
-    }
-    if clearFtst, smc.exists("Ftst") {
-        do { try smc.write("Ftst", value: 0); print("  Ftst = 0") }
-        catch { print("  Ftst restore failed: \(error)") }
-    }
-}
+    case "profiles":
+        let data = try DaemonClient.perform(.getConfig) ?? Data()
+        let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
+        print("Profiles:")
+        for p in config.profiles { print("  \(p.id == config.activeProfile ? "●" : " ") \(p.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(p.name)") }
+        print("Modifiers (stack on top of the profile):")
+        for m in config.modifiers {
+            var parts: [String] = []
+            if m.minPercent > 0 { parts.append("min \(Int(m.minPercent))%") }
+            if m.addPercent > 0 { parts.append("+\(Int(m.addPercent))%") }
+            if m.curveOffset > 0 { parts.append("ramp \(Int(m.curveOffset)) °C earlier") }
+            if let cap = m.maxPercent { parts.append("cap \(Int(cap))%") }
+            print("    \(m.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(m.name): \(parts.joined(separator: ", "))")
+        }
 
-func cmdTest(_ smc: SMC, fan: Int, rpm: Double, seconds: Int, forceUnlock: Bool) {
-    requireRoot()
-    let n = fanCount(smc)
-    guard fan >= 0 && fan < n else { fputs("Fan \(fan) does not exist (FNum = \(n)).\n", stderr); exit(1) }
-    let mn = (try? smc.readDouble("F\(fan)Mn")) ?? 0
-    let mx = (try? smc.readDouble("F\(fan)Mx")) ?? 0
-    let target = mx > 0 ? min(max(rpm, mn), mx) : rpm
-    print("Fan \(fan): min \(fmt(mn, 0)), max \(fmt(mx, 0)), target \(fmt(target, 0)) for \(seconds)s")
+    case "profile":
+        guard let id = rest.first else { usage() }
+        try DaemonClient.perform(.setProfile(id: id))
+        print("Profile → \(id)")
 
-    signal(SIGINT) { _ in interrupted = 1 }
-    signal(SIGTERM) { _ in interrupted = 1 }
+    case "set":
+        guard rest.count == 2 else { usage() }
+        let st = try DaemonClient.status()
+        let fans: [FanStatus] = rest[0] == "all" ? st.fans : (Int(rest[0]).flatMap { i in st.fans.first { $0.index == i } }.map { [$0] } ?? [])
+        guard !fans.isEmpty else { fail("no fan '\(rest[0])' (fans: \(st.fans.map { String($0.index) }.joined(separator: ", ")), or 'all')") }
+        let value = rest[1].lowercased()
+        for f in fans {
+            let mode: FanMode?
+            if value == "clear" { mode = nil }
+            else if value == "auto" { mode = .system }
+            else if value.hasSuffix("%"), let p = Double(value.dropLast()) { mode = .fixed(percent: min(max(p, 0), 100)) }
+            else if let r = Double(value.replacingOccurrences(of: "rpm", with: "")) {
+                mode = .fixed(percent: min(max((r - f.minRPM) / (f.maxRPM - f.minRPM) * 100, 0), 100))
+            } else { usage() }
+            try DaemonClient.perform(.setFanOverride(fan: f.index, mode: mode))
+        }
+        print("ok")
 
-    let md = modeKey(smc, fan)
-    print("Before: \(md) = \(fmt(try? smc.readDouble(md), 0)), Ftst = \(fmt(try? smc.readDouble("Ftst"), 0))")
-    var usedUnlock = false
-    var tookControl = false
-    defer {
-        if tookControl {
-            print("Restoring automatic control:")
-            restoreAuto(smc, fans: [fan], clearFtst: usedUnlock)
-            for t in [1, 3, 6] {
-                usleep(t == 1 ? 1_000_000 : (t == 3 ? 2_000_000 : 3_000_000))
-                print("  +\(t)s: Ac=\(fmt(try? smc.readDouble("F\(fan)Ac"), 0)) \(md)=\(fmt(try? smc.readDouble(md), 0)) Ftst=\(fmt(try? smc.readDouble("Ftst"), 0))")
+    case "boost":
+        if rest.first == "off" {
+            try DaemonClient.perform(.boost(seconds: nil))
+            print("Boost off")
+        } else {
+            let secs = rest.first.flatMap(parseDuration) ?? 600
+            try DaemonClient.perform(.boost(seconds: secs))
+            print("Boost for \(formatDuration(secs))")
+        }
+
+    case "mod":
+        guard rest.count >= 2 else { usage() }
+        let on = rest[1] == "on"
+        let secs = rest.count > 2 ? parseDuration(rest[2]) : nil
+        try DaemonClient.perform(.setModifier(id: rest[0], on: on, seconds: secs))
+        print("\(rest[0]) \(on ? "on" : "off (cooldown applies)")")
+
+    case "config":
+        if rest.first == "get" {
+            let data = try DaemonClient.perform(.getConfig) ?? Data()
+            print(String(decoding: data, as: UTF8.self))
+        } else if rest.first == "set", rest.count == 2 {
+            let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: Data(contentsOf: URL(fileURLWithPath: rest[1])))
+            try DaemonClient.perform(.putConfig(config))
+            print("Config updated")
+        } else { usage() }
+
+    case "sensors":
+        let smc = try SMC()
+        var readings: [SensorReading] = []
+        for key in try smc.allKeys() where key.hasPrefix("T") {
+            guard (try? smc.keyInfo(key))?.type == "flt ", let v = try? smc.readDouble(key),
+                  let d = SensorCatalog.describe(smcKey: key), SensorCatalog.isValid(v, group: d.group) else { continue }
+            readings.append(SensorReading(id: "smc:\(key)", name: d.name, group: d.group, celsius: v))
+        }
+        var hid: [String: Double] = [:]
+        for t in HIDThermal.read() where SensorCatalog.plausible.contains(t.celsius) { hid[t.name] = max(hid[t.name] ?? -999, t.celsius) }
+        for (n, v) in hid { if let d = SensorCatalog.describe(hidName: n), SensorCatalog.isValid(v, group: d.group) { readings.append(SensorReading(id: "hid:\(n)", name: d.name, group: d.group, celsius: v)) } }
+        let snap = SensorSnapshot(readings)
+        for (g, s) in snap.groupStats.sorted(by: { $0.key < $1.key }) {
+            print("group:\(g)".padding(toLength: 16, withPad: " ", startingAt: 0) + String(format: "n=%3d  min %5.1f  mean %5.1f  max %5.1f", s.count, s.min, s.mean, s.max))
+        }
+        if rest.contains("--all") {
+            print("")
+            for r in readings.sorted(by: { ($0.group, $0.id) < ($1.group, $1.id) }) {
+                print("  " + r.id.padding(toLength: 24, withPad: " ", startingAt: 0) + r.name.padding(toLength: 28, withPad: " ", startingAt: 0) + String(format: "%5.1f °C", r.celsius))
             }
         }
+        print(String(format: "\nhotspot (default curve source): %.1f °C", snap.value(.hotspot) ?? .nan))
+
+    case "diag":
+        runDiag(rest)
+
+    case "-h", "--help", "help":
+        usage()
+
+    default:
+        usage()
     }
-
-    print("Entering manual mode:")
-    do { usedUnlock = try enterManual(smc, fan: fan, forceUnlock: forceUnlock); tookControl = true }
-    catch { print("FAILED to enter manual mode: \(error)"); return }
-
-    let tg = "F\(fan)Tg"
-    do { try smc.write(tg, value: target); print("Wrote \(tg) = \(fmt(target, 0))") }
-    catch { print("FAILED to write \(tg): \(error)"); return }
-
-    var overrides = 0
-    for s in 1...max(1, seconds) {
-        for _ in 0..<10 where interrupted == 0 { usleep(100_000) }
-        if interrupted != 0 { print("Interrupted."); break }
-        let ac = try? smc.readDouble("F\(fan)Ac")
-        let tgBack = try? smc.readDouble(tg)
-        let mode = try? smc.readDouble(md)
-        var note = ""
-        if let tgBack, abs(tgBack - target) > 1 {
-            overrides += 1
-            note = "  <- target overridden, re-writing"
-            try? smc.write(tg, value: target)
-        }
-        print("  t=\(s)s  Ac=\(fmt(ac, 0))  Tg=\(fmt(tgBack, 0))  \(md)=\(fmt(mode, 0))\(note)")
-    }
-    print("Done. Target overridden \(overrides) time(s) by another controller.")
-}
-
-// MARK: - Entry
-
-var args = Array(CommandLine.arguments.dropFirst())
-guard let cmd = args.first else { usage() }
-args.removeFirst()
-
-let smc: SMC
-do { smc = try SMC() } catch { fputs("\(error)\n", stderr); exit(1) }
-
-switch cmd {
-case "fans": cmdFans(smc)
-case "temps": cmdTemps(smc, all: args.contains("--all"))
-case "keys": cmdKeys(smc, prefix: args.first)
-case "read":
-    guard let k = args.first else { usage() }
-    do {
-        let v = try smc.read(k)
-        print("\(k) [\(v.info.type)] \(v.info.size)B = \(fmt(v.doubleValue, 3))  (\(v.hex))")
-    } catch { print(error); exit(1) }
-case "write":
-    requireRoot()
-    guard args.count == 2, let val = Double(args[1]) else { usage() }
-    do { try smc.write(args[0], value: val); print("ok, \(args[0]) now = \(fmt(try? smc.readDouble(args[0]), 3))") }
-    catch { print(error); exit(1) }
-case "test":
-    let unlock = args.contains("--unlock")
-    let pos = args.filter { !$0.hasPrefix("--") }
-    guard pos.count >= 2, let fan = Int(pos[0]), let rpm = Double(pos[1]) else { usage() }
-    cmdTest(smc, fan: fan, rpm: rpm, seconds: pos.count > 2 ? Int(pos[2]) ?? 10 : 10, forceUnlock: unlock)
-case "auto":
-    requireRoot()
-    restoreAuto(smc, fans: Array(0..<fanCount(smc)), clearFtst: true)
-default: usage()
+} catch {
+    fail(error)
 }
