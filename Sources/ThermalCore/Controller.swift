@@ -126,6 +126,192 @@ public struct EmergencyGuard: Sendable {
     }
 }
 
+/// Time-aware exponential moving average, for display values that should not jump with
+/// momentary single-core bursts.
+public struct Smoother: Sendable {
+    public let seconds: Double
+    public private(set) var value: Double?
+    private var lastTime: Double?
+
+    public init(seconds: Double) { self.seconds = seconds }
+
+    @discardableResult
+    public mutating func update(_ sample: Double?, now: Double) -> Double? {
+        guard let sample else { return value }
+        if let v = value, let t = lastTime, seconds > 0 {
+            let alpha = 1 - exp(-max(0, now - t) / seconds)
+            value = v + alpha * (sample - v)
+        } else {
+            value = sample
+        }
+        lastTime = now
+        return value
+    }
+}
+
+public enum Trend: String, Codable, Sendable {
+    case rising, stable, falling
+
+    /// Glucose-meter style arrows: unambiguous at menu bar size.
+    public var arrow: String {
+        switch self {
+        case .rising: "↑"
+        case .stable: "→"
+        case .falling: "↓"
+        }
+    }
+}
+
+/// Classifies a (smoothed) temperature as rising, stable or falling from its slope over a
+/// window, with hysteresis so the arrow doesn't flicker around the threshold.
+public struct TrendTracker: Sendable {
+    public var windowSeconds: Double = 30
+    /// Slope (°C/min) needed to call it rising/falling.
+    public var enterRate: Double = 3
+    /// Slope (°C/min) below which it counts as stable again.
+    public var exitRate: Double = 1.5
+
+    public private(set) var trend: Trend = .stable
+    /// Current slope in °C per minute (nil until there is enough history).
+    public private(set) var rate: Double?
+    private var samples: [(t: Double, v: Double)] = []
+
+    public init() {}
+
+    @discardableResult
+    public mutating func update(_ value: Double?, now: Double) -> Trend {
+        guard let value else { return trend }
+        samples.append((now, value))
+        samples.removeAll { now - $0.t > windowSeconds }
+        guard let first = samples.first, now - first.t >= windowSeconds / 3 else { return trend }
+        let r = (value - first.v) / (now - first.t) * 60
+        rate = r
+        switch trend {
+        case .stable:
+            if r >= enterRate { trend = .rising } else if r <= -enterRate { trend = .falling }
+        case .rising:
+            if r <= -enterRate { trend = .falling } else if r < exitRate { trend = .stable }
+        case .falling:
+            if r >= enterRate { trend = .rising } else if r > -exitRate { trend = .stable }
+        }
+        return trend
+    }
+}
+
+/// Calm, human-readable temperatures for the UI (never used for control).
+///
+/// Each category is described by its **average** (what the part as a whole is doing) plus its
+/// **hot spot** (the single hottest sensor): one core bursting does not mean the CPU is hot.
+///
+/// Apple Silicon clusters power-gate at idle: their keys then read a 40.0 placeholder or drop
+/// out entirely. Every display group is smoothed; a gated group keeps its history and eases
+/// toward the coolest active group (physically what happens); the named "hottest" category
+/// only changes when another is clearly warmer; and the trend follows the continuous maximum
+/// of the averages, so a change of source never reads as a temperature change.
+public struct DisplayTemperatures: Sendable {
+    /// "cpu" is P and E clusters combined (what people read); P/E stay available as detail.
+    /// Control does NOT use this: `Aggregate.typical` keeps P and E apart so cool E-cores
+    /// can't dilute a hot P-cluster.
+    public static let groups = ["cpu", "cpu.p", "cpu.e", "gpu", "soc"]
+    public static let hottestCandidates = ["cpu", "gpu"]
+
+    public var smoothingSeconds = 8.0
+    public var switchMargin = 2.0
+    public var forgetAfterSeconds = 120.0
+
+    /// Smoothed average per group (also for groups that are currently gated).
+    public private(set) var values: [String: Double] = [:]
+    /// Smoothed hot spot (max) per group.
+    public private(set) var peaks: [String: Double] = [:]
+    /// Groups reporting right now.
+    public private(set) var active: Set<String> = []
+    public private(set) var hottestGroup: String?
+    public private(set) var trend = TrendTracker()
+
+    private var averageSmoothers: [String: Smoother] = [:]
+    private var peakSmoothers: [String: Smoother] = [:]
+    private var lastSeen: [String: Double] = [:]
+
+    public init() {}
+
+    /// The hottest category's smoothed average.
+    public var hottest: Double? { hottestGroup.flatMap { values[$0] } }
+
+    public mutating func update(_ snapshot: SensorSnapshot, now: Double) {
+        let stats = snapshot.groupStats
+        let present = Self.groups.filter { $0 != "cpu" }.compactMap { g in stats[g].map { (g, $0.mean) } }
+        let cold = present.map(\.1).min()
+        active = Set(present.map(\.0))
+
+        for g in Self.groups {
+            var avg = averageSmoothers[g] ?? Smoother(seconds: smoothingSeconds)
+            var peak = peakSmoothers[g] ?? Smoother(seconds: smoothingSeconds)
+            if let st = stats[g] {
+                if let seen = lastSeen[g], now - seen > smoothingSeconds {
+                    // Reactivated after being gated: the held value is only an estimate; start
+                    // from the real reading rather than blending the estimate into it.
+                    avg = Smoother(seconds: smoothingSeconds)
+                    peak = Smoother(seconds: smoothingSeconds)
+                }
+                avg.update(st.mean, now: now)
+                peak.update(st.max, now: now)
+                lastSeen[g] = now
+            } else if let seen = lastSeen[g], now - seen < forgetAfterSeconds,
+                      let a = avg.value, let p = peak.value {
+                avg.update(min(a, cold ?? a), now: now) // gated: cools, never warms
+                peak.update(min(p, cold ?? p), now: now)
+            } else {
+                averageSmoothers[g] = nil; peakSmoothers[g] = nil
+                values[g] = nil; peaks[g] = nil; lastSeen[g] = nil
+                continue
+            }
+            averageSmoothers[g] = avg; peakSmoothers[g] = peak
+            values[g] = avg.value; peaks[g] = peak.value
+        }
+
+        let candidates = Self.hottestCandidates.compactMap { g in values[g].map { (g, $0) } }
+        if let top = candidates.max(by: { $0.1 < $1.1 }) {
+            if let cur = hottestGroup, let curValue = values[cur], top.1 < curValue + switchMargin {
+                // keep the current source
+            } else {
+                hottestGroup = top.0
+            }
+            trend.update(top.1, now: now)
+        } else {
+            hottestGroup = nil
+        }
+    }
+}
+
+/// Final stage before the fans: limits how fast each fan's percentage may fall, so the end of a
+/// boost, a modifier switching off or the release grace eases down instead of dropping from
+/// 100 % to minimum at once. Rises pass through. `.system` resets the fan's state.
+public struct RampDownLimiter: Sendable {
+    private var output: [Int: Double] = [:]
+    private var lastTime: Double?
+
+    public init() {}
+
+    /// True while some fan is still easing toward a lower target.
+    public private(set) var isEasing = false
+
+    public mutating func apply(_ commands: inout [FanCommand], percentPerSecond rate: Double, now: Double) {
+        let dt = max(0, now - (lastTime ?? now))
+        lastTime = now
+        isEasing = false
+        for i in commands.indices {
+            guard case .percent(let target) = commands[i] else { output[i] = nil; continue }
+            var value = target
+            if let prev = output[i], target < prev, rate > 0 {
+                value = max(target, prev - rate * dt)
+                if value > target + 0.01 { isEasing = true }
+            }
+            output[i] = value
+            commands[i] = .percent(value)
+        }
+    }
+}
+
 /// Converts a fan percentage to RPM within the fan's limits.
 public func rpm(forPercent percent: Double, min: Double, max: Double) -> Double {
     let p = Swift.min(Swift.max(percent, 0), 100) / 100

@@ -22,7 +22,18 @@ do {
 
 final class ConnectionHandler: NSObject, ThermalDaemonXPC {
     private let uid: uid_t
-    init(uid: uid_t) { self.uid = uid }
+    private weak var connection: NSXPCConnection?
+    init(connection: NSXPCConnection) {
+        self.uid = connection.effectiveUserIdentifier
+        self.connection = connection
+    }
+
+    func subscribe(reply: @escaping (Data?) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let connection = self?.connection else { reply(nil); return }
+            reply(daemon.addSubscriber(connection))
+        }
+    }
 
     func status(detail: Bool, reply: @escaping (Data?) -> Void) {
         DispatchQueue.main.async { reply(daemon.statusData(detail: detail)) }
@@ -49,7 +60,12 @@ final class ConnectionHandler: NSObject, ThermalDaemonXPC {
 final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         c.exportedInterface = NSXPCInterface(with: ThermalDaemonXPC.self)
-        c.exportedObject = ConnectionHandler(uid: c.effectiveUserIdentifier)
+        c.exportedObject = ConnectionHandler(connection: c)
+        c.remoteObjectInterface = NSXPCInterface(with: ThermalClientXPC.self)
+        c.invalidationHandler = { [weak c] in
+            guard let c else { return }
+            DispatchQueue.main.async { daemon.removeSubscriber(c) }
+        }
         c.resume()
         return true
     }

@@ -9,7 +9,7 @@ public struct Cooldown: Codable, Hashable, Sendable {
     public var minSeconds: Double
     public var maxSeconds: Double
 
-    public init(untilBelowCelsius: Double? = nil, source: SensorSource = .hotspot, minSeconds: Double, maxSeconds: Double) {
+    public init(untilBelowCelsius: Double? = nil, source: SensorSource = .typical, minSeconds: Double, maxSeconds: Double) {
         self.untilBelowCelsius = untilBelowCelsius
         self.source = source
         self.minSeconds = minSeconds

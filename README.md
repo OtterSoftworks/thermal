@@ -4,14 +4,16 @@ A free, scriptable fan controller for Apple Silicon Macs (built and tested on an
 Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
-Phase 1: root daemon (`thermald`) and CLI (`fanctl`). The menu bar app comes in Phase 2.
+Phases 0–3 done: root daemon (`thermald`), CLI (`fanctl`), menu bar app (`Thermal.app`) with a
+profile and curve editor. Next: Phase 4, automatic workload detection and rules.
 
 ## Build, test, install
 ```sh
 swift build                 # debug build
 Scripts/test.sh             # unit tests (works with Command Line Tools only)
-Scripts/install.sh          # builds and installs the daemon + /usr/local/bin/fanctl (asks for sudo)
-Scripts/uninstall.sh        # removes it; fans go back to macOS (--purge also removes the config)
+Scripts/install.sh          # builds and installs the daemon, /usr/local/bin/fanctl and /Applications/Thermal.app (asks for sudo)
+Scripts/bundle-app.sh --install   # app only (no sudo), when only Sources/ThermalApp changed
+Scripts/uninstall.sh        # removes all of it; fans go back to macOS (--purge also removes the config)
 ```
 
 Command Line Tools only (no Xcode)? Run `sudo Scripts/fix-clt-paths.sh` once to silence the
@@ -19,6 +21,11 @@ harmless `ld: warning: search path '…/CommandLineTools/Developer/…' not foun
 expects a folder layout that only Xcode has; the script links it to the real folders).
 
 ## Use
+The menu bar shows the warmest part's average temperature with a trend arrow (↑ rising, → stable,
+↓ falling). Click it for fans, temperatures, profiles, boost and modifiers; "Open Thermal…" opens
+the window (overview with history, all sensors by category, profile/curve editor, modifiers,
+settings). Quitting the app does not stop fan control: that is the daemon's job.
+
 ```sh
 fanctl                      # status: fans, temperatures, profile, and why
 fanctl watch                # live view
@@ -28,6 +35,7 @@ fanctl boost 15m            # max fans for 15 minutes (fanctl boost off)
 fanctl set all 40%          # pin fans (fanctl set all clear)
 fanctl mod build on         # stack the "build" modifier; `off` starts its cooldown
 fanctl config get > my.json; fanctl config set my.json
+fanctl fanmap               # experiment: which sensors each fan cools (~5 min, loud)
 fanctl diag …               # raw SMC diagnostics (stop the daemon first for write tests)
 ```
 

@@ -12,12 +12,7 @@ import ThermalCore
 final class Daemon {
     static let activeInterval = 1.0
     static let idleInterval = 3.0
-    /// A curve must want control this long before the fans are taken from macOS
-    /// (taking them costs an ~8 s unlock; short CPU spikes should not trigger it).
-    static let engageDelay = 5.0
-    /// After the curves stop needing control, hold the fans at minimum this long before
-    /// handing them back, so the next spike continues smoothly instead of re-unlocking.
-    static let releaseGrace = 60.0
+    // Engage delay, release grace and ramp-down rate live in config.timing (Timing).
     private let driver: FanDriver
     private let sensors: SensorReader
     private(set) var config: ThermalConfig
@@ -45,15 +40,29 @@ final class Daemon {
         let profile: Profile
         let entries: [ModifierTracker.Entry]
         let hotspot: Double?
+        let display: (celsius: Double, group: String)?
+        let trend: Trend
+        let rate: Double?
         let emergency: Bool
         let now: Double
     }
+
+    /// Per-group smoothed maxima for display. The P-cluster summary bursts by 20–30 °C when a
+    /// single core spikes; showing the raw max made the label jump 49 → 76 → 49 °C. Smoothing
+    /// per group keeps the shown value *and* its named source stable.
+    private var displayTemps = DisplayTemperatures()
+    private var rampDown = RampDownLimiter()
     private var last: TickState?
+
+    /// Subscribed clients (menu bar apps) and the summary they were last sent.
+    private var subscribers: [ObjectIdentifier: NSXPCConnection] = [:]
+    private var lastPushed: ThermalSummary?
     private var wantSince: Double?
     private var idleSince: Double?
     /// Extra status text for the engage delay / release grace.
     private var transitionNote: String?
     private var detailCache: (time: Double, snapshot: SensorSnapshot)?
+    private var sensorHold = SensorHold()
 
     /// Curve used for fans in "system" mode when modifiers or a mixed state require control.
     private let fallback: Curve = {
@@ -157,17 +166,60 @@ final class Daemon {
         } else if wasEmergency {
             Log.notice("emergency over")
         }
+        rampDown.apply(&commands, percentPerSecond: config.effectiveTiming.rampDownPercentPerSecond, now: now)
+        if rampDown.isEasing, transitionNote == nil { transitionNote = "easing down" }
 
         lastCommands = commands
         if driver.apply(commands) { scheduleRetry() }
+        displayTemps.update(snapshot, now: now)
+        let display = displayTemps.hottest.flatMap { v in displayTemps.hottestGroup.map { (celsius: v, group: $0) } }
+        let trend = displayTemps.trend.trend
         last = TickState(snapshot: snapshot, profile: profile, entries: entries, hotspot: hotspot,
-                         emergency: inEmergency, now: now)
+                         display: display, trend: trend, rate: displayTemps.trend.rate, emergency: inEmergency, now: now)
 
         // Adaptive rate: slow down only when nothing is happening and nothing is close.
         let busy = commands.contains { $0 != .system } || inEmergency || !entries.isEmpty || wantSince != nil
+            || rampDown.isEasing
             || driver.isUnlocking || isNearThreshold(hotspot: hotspot, profile: profile)
         let next = busy ? Daemon.activeInterval : Daemon.idleInterval
         if next != interval { reschedule(next) }
+
+        publishSummary()
+    }
+
+    // MARK: Push to subscribers
+
+    func addSubscriber(_ connection: NSXPCConnection) -> Data? {
+        subscribers[ObjectIdentifier(connection)] = connection
+        lastPushed = nil // make sure the next change reaches the new subscriber
+        let summary = currentSummary()
+        return summary.flatMap { try? ThermalJSON.encoder().encode($0) }
+    }
+
+    func removeSubscriber(_ connection: NSXPCConnection) {
+        subscribers[ObjectIdentifier(connection)] = nil
+    }
+
+    private func currentSummary() -> ThermalSummary? {
+        guard let l = last else { return nil }
+        let maxRPM = (0..<driver.count).map { driver.actualRPM($0) }.max() ?? 0
+        return ThermalSummary(hotspot: l.display?.celsius ?? l.hotspot,
+                              hotspotSource: l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group },
+                              trend: l.trend,
+                              maxRPM: maxRPM, emergency: l.emergency,
+                              boosting: l.entries.contains { $0.modifier.id == BuiltIn.boost.id },
+                              profileID: l.profile.id)
+    }
+
+    /// Sends the summary only when it changed meaningfully (and only if anyone listens).
+    private func publishSummary() {
+        guard !subscribers.isEmpty, let summary = currentSummary(),
+              summary.differsMeaningfully(from: lastPushed),
+              let data = try? ThermalJSON.encoder().encode(summary) else { return }
+        lastPushed = summary
+        for connection in subscribers.values {
+            (connection.remoteObjectProxyWithErrorHandler { _ in } as? ThermalClientXPC)?.summaryChanged(data)
+        }
     }
 
     /// Engage delay and release grace (see the constants). `urgent` skips the engage delay.
@@ -179,8 +231,8 @@ final class Daemon {
             guard !controlling && !urgent else { wantSince = nil; return }
             let since = wantSince ?? now
             wantSince = since
-            if now - since < Daemon.engageDelay {
-                transitionNote = String(format: "warming, taking control in %.0f s", Daemon.engageDelay - (now - since))
+            if now - since < config.effectiveTiming.engageDelaySeconds {
+                transitionNote = String(format: "warming, taking control in %.0f s", config.effectiveTiming.engageDelaySeconds - (now - since))
                 commands = Array(repeating: .system, count: commands.count)
             }
         } else {
@@ -188,8 +240,8 @@ final class Daemon {
             guard controlling else { idleSince = nil; return }
             let since = idleSince ?? now
             idleSince = since
-            if now - since < Daemon.releaseGrace {
-                transitionNote = String(format: "cool, back to macOS in %.0f s", Daemon.releaseGrace - (now - since))
+            if now - since < config.effectiveTiming.releaseGraceSeconds {
+                transitionNote = String(format: "cool, back to macOS in %.0f s", config.effectiveTiming.releaseGraceSeconds - (now - since))
                 commands = Array(repeating: .percent(0), count: commands.count)
             } else {
                 idleSince = nil
@@ -270,12 +322,20 @@ final class Daemon {
         if detail {
             let now = Date().timeIntervalSinceReferenceDate
             if let c = detailCache, now - c.time < 2 { snapshot = c.snapshot } else {
-                snapshot = sensors.read(sensors.fullPlan)
+                snapshot = sensorHold.apply(sensors.read(sensors.fullPlan), now: now)
                 detailCache = (now, snapshot)
             }
         }
-        let st = makeStatus(snapshot: snapshot, profile: l.profile, entries: l.entries, hotspot: l.hotspot,
+        var st = makeStatus(snapshot: snapshot, profile: l.profile, entries: l.entries, hotspot: l.hotspot,
                             emergency: l.emergency, now: l.now, includeSensors: detail)
+        st.hotspotSmoothed = l.display?.celsius
+        st.hotspotSource = l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group }
+        st.hotspotTrend = l.trend
+        st.hotspotRate = l.rate
+        st.displayGroups = displayTemps.values
+        st.displayPeaks = displayTemps.peaks
+        st.typical = l.snapshot.value(.typical)
+        st.activeGroups = displayTemps.active.sorted()
         return try? ThermalJSON.encoder().encode(st)
     }
 
@@ -288,8 +348,11 @@ final class Daemon {
                 return ActiveModifier(id: e.modifier.id, name: e.modifier.name, phase: "active",
                                       remaining: until.map { max(0, $0 - now) })
             case .coolingDown(let since):
+                let c = e.modifier.cooldown
                 return ActiveModifier(id: e.modifier.id, name: e.modifier.name, phase: "cooling down",
-                                      remaining: max(0, e.modifier.cooldown.maxSeconds - (now - since)))
+                                      remaining: max(0, c.maxSeconds - (now - since)),
+                                      untilBelowCelsius: c.untilBelowCelsius,
+                                      minRemaining: max(0, c.minSeconds - (now - since)))
             }
         }
 

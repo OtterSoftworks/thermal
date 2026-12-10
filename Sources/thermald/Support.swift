@@ -83,7 +83,12 @@ enum ConfigStore {
             return .default
         }
         do {
-            return try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
+            var config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
+            if config.migrate() {
+                Log.info("config: migrated to version \(config.version)")
+                save(config)
+            }
+            return config
         } catch {
             let backup = url.deletingPathExtension().appendingPathExtension("invalid.json")
             try? FileManager.default.removeItem(at: backup)

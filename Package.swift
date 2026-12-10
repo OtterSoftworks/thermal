@@ -9,6 +9,7 @@ let package = Package(
         .library(name: "ThermalCore", targets: ["ThermalCore"]),
         .executable(name: "thermald", targets: ["thermald"]),
         .executable(name: "fanctl", targets: ["fanctl"]),
+        .executable(name: "Thermal", targets: ["ThermalApp"]),
     ],
     targets: [
         // C shim for the AppleSMC user client and IOHIDEventSystem thermal sensors.
@@ -27,6 +28,12 @@ let package = Package(
         .executableTarget(
             name: "fanctl",
             dependencies: ["SMCKit", "ThermalCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // Menu bar app (bundled into Thermal.app by Scripts/bundle-app.sh).
+        .executableTarget(
+            name: "ThermalApp",
+            dependencies: ["ThermalCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(name: "ThermalCoreTests", dependencies: ["ThermalCore"]),

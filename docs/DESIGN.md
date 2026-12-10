@@ -142,6 +142,29 @@ Each fan has one **mode**:
 5. Ramp limit: at most +X RPM/s going up (fast) and −Y RPM/s going down (slow), for a quiet spin-down.
 6. Clamp to `[F_Mn, F_Mx]`, and write only if the change is more than 50 RPM, to avoid SMC churn.
 
+## 4a. Temperatures: what the fans follow and what people see (decided 2026-12-10)
+
+Findings on the M4 Pro: a single P-core bursts 20–30 °C above its cluster for a few seconds;
+idle clusters power-gate, and their keys then vanish or read a 40.0 placeholder; gated GPU keys
+read −4…4 °C.
+
+- **Curves follow `Aggregate.typical`** (default source, config v2 migrates old configs): per
+  category (P-cores, E-cores, GPU) `max(average, hot spot − 12 °C)`, then the warmest category.
+  Single-core bursts no longer spin the fans up; a core pinned near its limit still counts;
+  under sustained all-core load average ≈ max, so cooling is unchanged. P and E stay separate
+  here so cool E-cores can't dilute a hot P-cluster.
+- **Safety follows the hottest single sensor**, always.
+- **Display** (`DisplayTemperatures`, never used for control): per-category smoothed averages
+  and hot spots; "CPU" is P+E combined; the menu bar shows the warmest of CPU/GPU with a trend
+  arrow (30 s slope, 3 °C/min to enter, 1.5 to leave). Gated groups keep their value and ease
+  toward the coolest active one; the named source changes only at a 2 °C margin.
+- **Sensor list** (`SensorHold`): sleeping sensors show their recent average marked idle,
+  settling toward their active neighbours, and are excluded from category statistics. Any
+  average restarts from the fresh reading when a sensor or group wakes (no stale 74 °C).
+- **Fan map** (`fanctl fanmap`, measured): the left fan cools the CPU ~1 °C more (up to 2.9 °C
+  per P-cluster); everything else is shared. Linked fans are the right default; for a quieter
+  side, slow the right fan.
+
 ## 5. Profiles, automation and workload detection
 
 What Macs Fan Control lacks or paywalls: presets, multi-point curves, composite sensors, and any automatic switching. All of these are core features here.
@@ -228,7 +251,7 @@ Implemented and unit-tested in `ThermalCore` (`Modifier.swift`, `Controller.swif
 
 - When the daemon exits (SIGTERM, a crash via a signal handler, or uninstall), it **restores every fan to Auto** (`F{n}Md = 0`, clears `Ftst`).
 - The daemon runs a sensor sanity check every tick. If sensor reads fail or values are impossible for more than 5 s, it falls back to Auto.
-- Emergency override: if any CPU or GPU sensor reads at least the threshold (default 95 °C), fans go to max until the temperature is 10 °C below the threshold.
+- Emergency override: if any CPU or GPU sensor (the single hottest, never an average) reads at least the threshold (default 100 °C), fans go to max until it is below the release temperature (default 90 °C). Both are in `config.safety`.
 - On sleep/wake, the daemon re-applies its state after wake, because the SMC resets.
 - Conflict detection: it warns if another fan controller (e.g. Macs Fan Control) has the SMC open or keeps overwriting targets.
 - XPC: anyone may read status; changes require root or an admin account (personal ad-hoc build; no code-signing check).
@@ -328,9 +351,9 @@ Goal: Thermal should never show up in Activity Monitor. Macs Fan Control felt in
 |---|---|---|
 | 0. Spike | `fanctl` debug CLI: dump all SMC keys, list fans and temps; as root, set fan 0 to a fixed RPM and restore it | Confirmed write sequence on this M4 Pro / macOS 27 |
 | 1. Core | SMCKit, ThermalCore (model, controller, modifiers, catalog; 26 tests), `thermald` (fan driver, XPC, sleep/wake, signals, config), `fanctl` client, install scripts | Fans follow the Balanced curve; `boost`/`mod` stack; kill -9 the daemon and fans return to auto |
-| ✅ 1 done (2026-12-10) | Open polish: ramp down after boost/grace instead of dropping instantly; show "until < 60 °C or 1m55s" for temperature cooldowns; make engage delay and grace configurable | |
-| 2. App | Menu bar app with live readings, per-fan manual/auto control, and daemon status | Daily-usable replacement for basic MFC use |
-| 3. Curves and profiles | Curve editor, composite sensors, unlimited profiles, import/export | Feature parity or better than paid MFC |
+| ✅ 1 done (2026-12-10) | Polish done 2026-12-10: fans ease down (5 %/s) after boost/grace/modifiers; cooldowns read "until < 60 °C or 1m55s"; engage delay, grace and ramp-down are in `config.timing` and Settings | |
+| ✅ 2. App (2026-12-10) | Menu bar app (AppKit status item + SwiftUI popover/window), push updates from the daemon, overview with history, sensors by category, settings | Daily-usable replacement for basic MFC use |
+| ✅ 3. Curves and profiles (2026-12-10) | Curve editor (drag/add/remove points, live operating point, advanced response), per-fan or linked modes, unlimited profiles, duplicate/delete, import/export | Feature parity or better than paid MFC. Hands-on check pending |
 | 4. Automation | Rules engine, process/workload detector and library, call detection, cool-down tail, boost timer | `cargo build` switches to Build within 4 s and returns 45 s after it ends |
 | 5. Integrations | `fanctl` complete, App Intents/Shortcuts, global hotkeys, notifications | Profile switch from Shortcuts and the terminal |
 | 6. Polish | History graphs (persisted 24 h ring buffer), conflict detection, learn mode, icon | — |

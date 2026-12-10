@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds thermald + fanctl and installs the daemon as a LaunchDaemon (asks for sudo).
-# Run as your normal user: the build must not run as root.
+# Builds thermald + fanctl + Thermal.app; installs the daemon as a LaunchDaemon (asks for sudo),
+# fanctl to /usr/local/bin and the menu bar app to /Applications (then launches it).
+# Run as your normal user: the build must not run as root. App-only updates: Scripts/bundle-app.sh --install
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +31,9 @@ sudo /bin/bash -euo pipefail -c "
     install -m 755 .build/release/fanctl '$CLI'
     launchctl bootstrap system '$PLIST'
 "
+
+echo "==> Installing the menu bar app"
+Scripts/bundle-app.sh --install
 
 sleep 2
 echo "==> Installed. Daemon log: $LOGDIR/thermald.log"

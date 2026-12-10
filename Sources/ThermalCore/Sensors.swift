@@ -6,6 +6,9 @@ public struct SensorReading: Codable, Hashable, Sendable {
     public var name: String
     public var group: String
     public var celsius: Double
+    /// Set when the sensor did not report this time (power-gated) and the last value is held:
+    /// seconds since it last reported.
+    public var heldSeconds: Double?
 
     public init(id: String, name: String, group: String, celsius: Double) {
         self.id = id
@@ -55,7 +58,38 @@ public struct SensorSnapshot: Sendable {
         switch source.aggregate {
         case .max: return values.max()
         case .mean: return values.reduce(0, +) / Double(values.count)
+        case .typical: return typicalValue(source)
         }
+    }
+
+    /// See `Aggregate.typical`. Categories are the readings' own groups (cpu.p, cpu.e, gpu…).
+    private func typicalValue(_ source: SensorSource) -> Double? {
+        var groups: Set<String> = []
+        var perCategory: [String: [Double]] = [:]
+        for input in source.inputs {
+            if input.hasPrefix("group:") { groups.insert(String(input.dropFirst(6))) }
+        }
+        for r in readings {
+            let byGroup = SensorCatalog.groups(containing: r.group).contains { groups.contains($0) }
+            if byGroup || source.inputs.contains(r.id) { perCategory[r.group, default: []].append(r.celsius) }
+        }
+        return perCategory.values.compactMap { vs -> Double? in
+            guard let hi = vs.max() else { return nil }
+            let mean = vs.reduce(0, +) / Double(vs.count)
+            return Swift.max(mean, hi - Aggregate.typicalHotSpotMargin)
+        }.max()
+    }
+
+    /// The hottest reading among a source's inputs (for showing *where* the heat is).
+    public func hottest(_ source: SensorSource) -> SensorReading? {
+        var groups: Set<String> = []
+        var ids: Set<String> = []
+        for input in source.inputs {
+            if input.hasPrefix("group:") { groups.insert(String(input.dropFirst(6))) } else { ids.insert(input) }
+        }
+        return readings
+            .filter { r in ids.contains(r.id) || SensorCatalog.groups(containing: r.group).contains { groups.contains($0) } }
+            .max { $0.celsius < $1.celsius }
     }
 
     public var groupStats: [String: GroupStat] {
@@ -164,5 +198,86 @@ extension ThermalConfig {
         for m in modifiers { need.add(m.cooldown.source) }
         need.add(.hotspot) // fallback curve
         return need
+    }
+}
+
+/// Keeps a temperature on screen for sensors that are powered down.
+///
+/// Gated parts either vanish (GPU, clusters) or, for per-core keys, read a 40.0 placeholder.
+/// Instead of dropping them or printing "idle", each sensor shows its recent average (an
+/// ~8 s EMA of its real readings), marked with `heldSeconds`. While held, the value cools
+/// toward the live average of its own group (an idle core settles near its neighbours) and
+/// never warms. Sensors that vanished entirely are dropped after `dropSeconds`.
+public struct SensorHold: Sendable {
+    public var dropSeconds: Double
+    public var averagingSeconds = 8.0
+    public var settleSeconds = 30.0
+
+    private struct State: Sendable {
+        var reading: SensorReading
+        var average: Smoother
+        var shown: Double
+        var lastReal: Double
+        var lastUpdate: Double
+    }
+    private var state: [String: State] = [:]
+
+    public init(dropSeconds: Double = 600) { self.dropSeconds = dropSeconds }
+
+    /// Per-core keys read exactly 40.0 while their core sleeps.
+    public static func isPlaceholder(_ r: SensorReading) -> Bool {
+        r.group.hasSuffix(".core") && r.celsius == 40
+    }
+
+    public mutating func apply(_ snapshot: SensorSnapshot, now: Double) -> SensorSnapshot {
+        var liveByGroup: [String: [Double]] = [:]
+        for r in snapshot.readings where !Self.isPlaceholder(r) { liveByGroup[r.group, default: []].append(r.celsius) }
+        let liveMean = liveByGroup.mapValues { $0.reduce(0, +) / Double($0.count) }
+
+        var out: [SensorReading] = []
+        var seen = Set<String>()
+        for r in snapshot.readings {
+            seen.insert(r.id)
+            if !Self.isPlaceholder(r) {
+                var st = state[r.id] ?? State(reading: r, average: Smoother(seconds: averagingSeconds),
+                                              shown: r.celsius, lastReal: now, lastUpdate: now)
+                if now - st.lastReal > averagingSeconds {
+                    // Back from idle: its old average is stale (it may have been 74 °C when it
+                    // slept). Start over from the fresh reading instead of blending with it.
+                    st.average = Smoother(seconds: averagingSeconds)
+                }
+                st.reading = r
+                st.average.update(r.celsius, now: now)
+                st.shown = st.average.value ?? r.celsius
+                st.lastReal = now
+                st.lastUpdate = now
+                state[r.id] = st
+                out.append(r) // live sensors show their live value
+            } else if let held = hold(r.id, group: r.group, liveMean: liveMean, now: now) {
+                out.append(held)
+            } else {
+                out.append(r) // idle and never seen active: no history to show
+            }
+        }
+        for id in Array(state.keys) where !seen.contains(id) {
+            guard let st = state[id] else { continue }
+            if now - st.lastReal > dropSeconds { state[id] = nil; continue }
+            if let held = hold(id, group: st.reading.group, liveMean: liveMean, now: now) { out.append(held) }
+        }
+        return SensorSnapshot(out)
+    }
+
+    private mutating func hold(_ id: String, group: String, liveMean: [String: Double], now: Double) -> SensorReading? {
+        guard var st = state[id] else { return nil }
+        if let target = liveMean[group], target < st.shown {
+            let alpha = 1 - exp(-max(0, now - st.lastUpdate) / settleSeconds)
+            st.shown += alpha * (target - st.shown)
+        }
+        st.lastUpdate = now
+        state[id] = st
+        var r = st.reading
+        r.celsius = st.shown
+        r.heldSeconds = now - st.lastReal
+        return r
     }
 }

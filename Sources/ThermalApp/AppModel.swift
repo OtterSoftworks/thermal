@@ -1,0 +1,298 @@
+import Foundation
+import Observation
+import ServiceManagement
+import SwiftUI
+import ThermalCore
+
+/// What the menu bar label shows.
+enum LabelStyle: String, CaseIterable, Identifiable {
+    case icon, temperature, rpm, both
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .icon: "Icon only"
+        case .temperature: "Icon + temperature"
+        case .rpm: "Icon + fan speed"
+        case .both: "Icon + temperature + fan speed"
+        }
+    }
+}
+
+struct HistoryPoint: Identifiable {
+    let id = UUID()
+    let time: Date
+    let hotspot: Double
+    /// Smoothed category averages (held while gated).
+    let cpu: Double?
+    let gpu: Double?
+    let rpm: [Double]
+}
+
+/// App state, push subscription and polling.
+///
+/// Follows the performance budget (docs/DESIGN.md §10). With the menu and window closed the
+/// app does no polling at all: the daemon pushes a small summary only when something visible
+/// changes (±1 °C, ±100 rpm, fans on/off, emergency, boost, profile). Open menu or visible
+/// window → full status every 1 s. Full sensor detail only while the Sensors page is on
+/// screen. History is collected only while the window is visible.
+@MainActor @Observable
+final class AppModel {
+    private(set) var status: ThermalStatus?
+    private(set) var detail: ThermalStatus?
+    private(set) var config: ThermalConfig?
+    private(set) var error: String?
+    private(set) var history: [HistoryPoint] = []
+
+    /// What the menu bar label shows. Kept separate from `status` and only assigned when it
+    /// changes: re-rendering the status item makes AppKit re-layout it, which was the app's
+    /// main idle cost (~1 % CPU when the label read `status` directly).
+    private(set) var summary: ThermalSummary?
+    @ObservationIgnored private var subscribed = false
+
+    private(set) var labelSymbol = "fan.slash"
+    private(set) var labelText = ""
+    /// Values currently shown in the label, for display hysteresis.
+    @ObservationIgnored private var shownTemp: Double?
+    @ObservationIgnored private var shownRPM: Double?
+    @ObservationIgnored private var shownTrend: Trend?
+    @ObservationIgnored private var shownAt = Date.distantPast
+
+    var menuOpen = false { didSet { if menuOpen != oldValue { restartLoop() } } }
+    var windowVisible = false {
+        didSet {
+            guard windowVisible != oldValue else { return }
+            if !windowVisible { history.removeAll(keepingCapacity: false) }
+            restartLoop()
+        }
+    }
+    var sensorsVisible = false { didSet { if sensorsVisible != oldValue { restartLoop() } } }
+
+    @ObservationIgnored @AppStorage("labelStyle") var labelStyleRaw = LabelStyle.temperature.rawValue
+    @ObservationIgnored @AppStorage("fahrenheit") var fahrenheit = false
+
+    @ObservationIgnored private let client = DaemonClient()
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var lastDetail = Date.distantPast
+    /// 10 min at one point per 3 s: the charts redraw on each new point, and 1 Hz cost ~0.5 %
+    /// CPU while the window was open without making the 10-minute view any more readable.
+    private static let historyLimit = 200
+    private static let historyInterval = 3.0
+    @ObservationIgnored private var lastRecorded = Date.distantPast
+
+    var labelStyle: LabelStyle {
+        get { access(keyPath: \.labelStyleRaw); return LabelStyle(rawValue: labelStyleRaw) ?? .temperature }
+        set { withMutation(keyPath: \.labelStyleRaw) { labelStyleRaw = newValue.rawValue }; updateLabel(force: true); restartLoop() }
+    }
+
+    var useFahrenheit: Bool {
+        get { access(keyPath: \.fahrenheit); return fahrenheit }
+        set { withMutation(keyPath: \.fahrenheit) { fahrenheit = newValue }; updateLabel(force: true) }
+    }
+
+    init() {
+        client.onSummary = { [weak self] s in
+            Task { @MainActor in self?.receive(s) }
+        }
+        client.onDisconnect = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.subscribed = false
+                self.restartLoop()
+            }
+        }
+        restartLoop()
+    }
+
+    private func receive(_ s: ThermalSummary) {
+        summary = s
+        error = nil
+        updateLabel()
+    }
+
+    // MARK: Polling
+
+    /// Restarting refreshes immediately (e.g. when the menu opens). While nothing is visible the
+    /// loop only makes sure the push subscription exists, then ends; if the daemon is not
+    /// reachable it retries every 10 s.
+    private func restartLoop() {
+        loop?.cancel()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.menuOpen || self.windowVisible {
+                    await self.refresh()
+                    try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(250))
+                } else {
+                    if !self.subscribed { await self.subscribe() }
+                    if self.subscribed { return } // pushes drive the label from here on
+                    try? await Task.sleep(for: .seconds(10), tolerance: .seconds(2))
+                }
+            }
+        }
+    }
+
+    private func subscribe() async {
+        do {
+            let s = try await client.subscribe()
+            subscribed = true
+            receive(s)
+            if config == nil { config = try? await client.config() }
+        } catch {
+            status = nil
+            summary = nil
+            self.error = error.localizedDescription
+            updateLabel(force: true)
+        }
+    }
+
+    func refresh() async {
+        do {
+            let st = try await client.status(detail: false)
+            status = st
+            summary = ThermalSummary(st)
+            error = nil
+            if config == nil { config = try? await client.config() }
+            if windowVisible, Date().timeIntervalSince(lastRecorded) >= Self.historyInterval - 0.2 {
+                lastRecorded = Date()
+                record(st)
+            }
+            if sensorsVisible, Date().timeIntervalSince(lastDetail) >= 2 {
+                detail = try await client.status(detail: true)
+                lastDetail = Date()
+            }
+        } catch {
+            status = nil
+            summary = nil
+            self.error = error.localizedDescription
+        }
+        updateLabel()
+    }
+
+    /// Updates the label only for meaningful changes: each status item redraw costs ~14 ms of
+    /// CPU, and the hotspot is spiky. Measured: label redraw on every poll ≈ 0.48 % CPU;
+    /// icon-only ≈ 0.01 %. Temperature moves ≥ 2 °C, RPM ≥ 300, fans starting/stopping,
+    /// emergency and boost update immediately; otherwise at most every 15 s.
+    private func updateLabel(force: Bool = false) {
+        let sm = summary
+        let symbol: String
+        if sm == nil { symbol = "fan.slash" }
+        else if sm!.emergency { symbol = "exclamationmark.triangle.fill" }
+        else if sm!.boosting { symbol = "fan.fill" }
+        else { symbol = "fan" }
+
+        let hot = sm?.hotspot
+        let rpm = sm?.maxRPM
+        let stale = Date().timeIntervalSince(shownAt) >= 15
+        let tempMoved = abs((hot ?? -100) - (shownTemp ?? -100)) >= 2
+        let rpmMoved = abs((rpm ?? -1000) - (shownRPM ?? -1000)) >= 300 || ((rpm ?? 0) < 1) != ((shownRPM ?? 0) < 1)
+        let style = labelStyle
+        let showsTemp = style == .temperature || style == .both
+        let showsRPM = style == .rpm || style == .both
+        let wanted = force || stale || symbol != labelSymbol || (showsTemp && sm?.trend != shownTrend) || (showsTemp && tempMoved) || (showsRPM && rpmMoved)
+
+        if symbol != labelSymbol { labelSymbol = symbol }
+        guard wanted else { return }
+        var parts: [String] = []
+        if showsTemp { parts.append(temp(hot, unit: false) + (sm?.trend?.arrow ?? "")) }
+        if showsRPM { parts.append(rpm.map { $0 < 1 ? "off" : String(format: "%.1fk", $0 / 1000) } ?? "–") }
+        let text = parts.joined(separator: " ")
+        shownTemp = hot
+        shownRPM = rpm
+        shownTrend = sm?.trend
+        shownAt = Date()
+        if text != labelText { labelText = text }
+    }
+
+    private func record(_ st: ThermalStatus) {
+        guard let hot = st.hotspotSmoothed ?? st.hotspot else { return }
+        let shown = st.displayGroups ?? [:] // smoothed and held: gated parts don't drop to nothing
+        history.append(HistoryPoint(time: st.time, hotspot: hot,
+                                    cpu: shown["cpu"] ?? st.groups["cpu"]?.mean, gpu: shown["gpu"] ?? st.groups["gpu"]?.mean,
+                                    rpm: st.fans.map(\.actualRPM)))
+        if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
+    }
+
+    // MARK: Actions
+
+    private func send(_ request: ThermalRequest, reloadConfig: Bool = false) {
+        Task {
+            do {
+                try await client.perform(request)
+                if reloadConfig { config = try? await client.config() }
+                await refresh()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func setProfile(_ id: String) { send(.setProfile(id: id), reloadConfig: true) }
+    func boost(seconds: Double?) { send(.boost(seconds: seconds)) }
+    func setModifier(_ id: String, on: Bool) { send(.setModifier(id: id, on: on, seconds: nil)) }
+    func setFan(_ index: Int, mode: FanMode?) { send(.setFanOverride(fan: index, mode: mode)) }
+    func clearOverrides() { send(.clearOverrides) }
+
+    /// Replaces the daemon's config (profiles, modifiers, safety). Throws the daemon's message.
+    func saveConfig(_ new: ThermalConfig) async throws {
+        try await client.perform(.putConfig(new))
+        config = try await client.config()
+        await refresh()
+    }
+
+    /// Applies `change` to the current config and saves it.
+    func updateConfig(_ change: (inout ThermalConfig) -> Void) async throws {
+        guard var c = config else { throw DaemonError(message: "Not connected to the daemon") }
+        change(&c)
+        try await saveConfig(c)
+    }
+
+    // MARK: Derived state
+
+    var activeProfile: Profile? {
+        guard let config, let status else { return nil }
+        return config.profile(status.profileID)
+    }
+
+    /// "cooling down until < 60 °C or 1m55s" in the user's units.
+    func phaseText(_ m: ActiveModifier) -> String {
+        m.phaseText(temperature: { self.temp($0) }, duration: formatDuration)
+    }
+
+    func isModifierOn(_ id: String) -> Bool {
+        status?.modifiers.contains { $0.id == id && $0.phase == "active" } ?? false
+    }
+
+    var boostRemaining: Double? {
+        status?.modifiers.first { $0.id == BuiltIn.boost.id && $0.phase == "active" }?.remaining
+    }
+
+    // MARK: Formatting
+
+    func temp(_ celsius: Double?, unit: Bool = true) -> String {
+        guard let c = celsius else { return "–" }
+        let v = useFahrenheit ? c * 9 / 5 + 32 : c
+        return String(format: "%.0f", v) + (unit ? (useFahrenheit ? "°F" : "°C") : "°")
+    }
+
+    // MARK: Launch at login
+
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                self.error = "Launch at login: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+func rpmText(_ rpm: Double) -> String {
+    rpm < 1 ? "Off" : "\(Int(rpm.rounded())) rpm"
+}
+
+func fanFraction(_ f: FanStatus) -> Double {
+    guard f.maxRPM > f.minRPM, f.actualRPM > 0 else { return 0 }
+    return min(max((f.actualRPM - f.minRPM) / (f.maxRPM - f.minRPM), 0.02), 1)
+}

@@ -4,6 +4,14 @@ import Foundation
 
 public enum Aggregate: String, Codable, Sendable, CaseIterable {
     case max, mean
+    /// Per category (P-cores, E-cores, GPU…): max(average, hot spot − 12 °C); then the warmest
+    /// category. Follows what a part as a whole is doing, so single-core bursts don't spin the
+    /// fans up, while one core pinned near its limit still counts (with 12 °C less weight).
+    /// Under sustained all-core load average ≈ max, so cooling under real load is unchanged.
+    case typical
+
+    /// How far below the hot spot a category's value may sit (see `typical`).
+    public static let typicalHotSpotMargin = 12.0
 }
 
 /// A temperature input for a curve: sensor IDs ("smc:Tp1i", "hid:PMU tdie1") and/or
@@ -17,8 +25,10 @@ public struct SensorSource: Codable, Hashable, Sendable {
         self.aggregate = aggregate
     }
 
-    /// Hottest CPU or GPU sensor. Measured on the M4 Pro to react fastest under load.
+    /// Hottest CPU or GPU sensor: reacts to any single-core spike. Used for safety.
     public static let hotspot = SensorSource(["group:cpu", "group:gpu"], aggregate: .max)
+    /// The default curve input: CPU/GPU per-category average with a hot-spot floor.
+    public static let typical = SensorSource(["group:cpu", "group:gpu"], aggregate: .typical)
 }
 
 // MARK: - Curves
@@ -54,7 +64,7 @@ public struct Curve: Codable, Hashable, Sendable {
     public var rampDownPercentPerSecond: Double
 
     public init(
-        source: SensorSource = .hotspot,
+        source: SensorSource = .typical,
         points: [CurvePoint],
         below: IdleBehavior = .system,
         smoothingSeconds: Double = 4,
@@ -161,19 +171,66 @@ public struct Safety: Codable, Hashable, Sendable {
 
 // MARK: - Config
 
+/// When Thermal takes the fans from macOS and gives them back, and how gently it slows down.
+public struct Timing: Codable, Hashable, Sendable {
+    /// A curve must want the fans this long before Thermal takes them (stops spike flapping).
+    public var engageDelaySeconds: Double
+    /// Fans stay at minimum this long after the curve no longer needs them, then go back to macOS.
+    public var releaseGraceSeconds: Double
+    /// Upper limit on how fast any fan slows down (boost ending, modifier off, grace). Speeding
+    /// up is never limited here.
+    public var rampDownPercentPerSecond: Double
+
+    public init(engageDelaySeconds: Double = 5, releaseGraceSeconds: Double = 60, rampDownPercentPerSecond: Double = 5) {
+        self.engageDelaySeconds = engageDelaySeconds
+        self.releaseGraceSeconds = releaseGraceSeconds
+        self.rampDownPercentPerSecond = rampDownPercentPerSecond
+    }
+}
+
 public struct ThermalConfig: Codable, Hashable, Sendable {
     public var version: Int
     public var profiles: [Profile]
     public var activeProfile: String
     public var modifiers: [Modifier]
     public var safety: Safety
+    /// Optional in the file; `effectiveTiming` fills in defaults.
+    public var timing: Timing?
 
-    public init(version: Int = 1, profiles: [Profile], activeProfile: String, modifiers: [Modifier], safety: Safety) {
+    public var effectiveTiming: Timing { timing ?? Timing() }
+
+    public init(version: Int = ThermalConfig.currentVersion, profiles: [Profile], activeProfile: String, modifiers: [Modifier],
+                safety: Safety, timing: Timing? = nil) {
         self.version = version
         self.profiles = profiles
         self.activeProfile = activeProfile
         self.modifiers = modifiers
         self.safety = safety
+        self.timing = timing
+    }
+
+    public static let currentVersion = 2
+
+    /// Upgrades a stored config. v1 → v2: curves and cooldowns that used the old default source
+    /// (hottest single sensor) move to `.typical`. Safety keeps the hottest sensor.
+    /// Returns true when something changed (the caller saves it).
+    public mutating func migrate() -> Bool {
+        guard version < Self.currentVersion else { return false }
+        if version < 2 {
+            for p in profiles.indices {
+                for f in profiles[p].fans.indices {
+                    if case .curve(var c) = profiles[p].fans[f], c.source == .hotspot {
+                        c.source = .typical
+                        profiles[p].fans[f] = .curve(c)
+                    }
+                }
+            }
+            for m in modifiers.indices where modifiers[m].cooldown.source == .hotspot {
+                modifiers[m].cooldown.source = .typical
+            }
+        }
+        version = Self.currentVersion
+        return true
     }
 
     public func profile(_ id: String) -> Profile? { profiles.first { $0.id == id } }
@@ -199,9 +256,10 @@ public enum BuiltIn {
     ])
 
     /// Starts earlier than Apple (which kept fans off up to ~69 °C under full load on the M4 Pro).
-    public static let balanced = Profile(id: "balanced", name: "Balanced", symbol: "circle.lefthalf.filled", fans: [
-        .curve(Curve(points: [.init(60, 0), .init(70, 25), .init(85, 65), .init(95, 100)])),
-    ])
+    public static let balancedCurve = Curve(points: [.init(60, 0), .init(70, 25), .init(85, 65), .init(95, 100)])
+
+    public static let balanced = Profile(id: "balanced", name: "Balanced", symbol: "circle.lefthalf.filled",
+                                         fans: [.curve(balancedCurve)])
 
     /// Fans always on, ramping early to keep clocks up during sustained load.
     public static let performance = Profile(id: "performance", name: "Performance", symbol: "bolt.fill", fans: [

@@ -15,6 +15,7 @@ func usage() -> Never {
       fanctl mod ID on [DURATION] | off Switch a modifier (e.g. build), stacked on the profile
       fanctl config get | set FILE      Read or replace the daemon's JSON config
       fanctl sensors                    Named sensors and group summary (direct, no daemon)
+      fanctl fanmap [--seconds N]       Experiment: which sensors each fan cools (~5 min, loud)
       fanctl diag …                     Low-level SMC diagnostics (see `fanctl diag`)
 
     Workflow example:  fanctl mod build on && cargo build --release; fanctl mod build off
@@ -41,7 +42,7 @@ func formatDuration(_ s: Double) -> String {
 func printStatus(_ st: ThermalStatus) {
     print("Profile: \(st.profileName)    \(st.reason)")
     for m in st.modifiers {
-        print("  ⊕ \(m.name) — \(m.phase)\(m.remaining.map { ", \(formatDuration($0)) left" } ?? "")")
+        print("  ⊕ \(m.name) — \(m.phaseText(temperature: { String(format: "%.0f °C", $0) }, duration: formatDuration))")
     }
     print("")
     for f in st.fans {
@@ -170,6 +171,8 @@ do {
         }
         print(String(format: "\nhotspot (default curve source): %.1f °C", snap.value(.hotspot) ?? .nan))
 
+    case "fanmap":
+        cmdFanMap(rest)
     case "diag":
         runDiag(rest)
 

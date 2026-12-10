@@ -1,0 +1,264 @@
+import AppKit
+import SwiftUI
+import ThermalCore
+
+/// The menu bar popover. Mirrors what a native menu offers (fans, profiles, quit) and adds the
+/// "why" line, temperatures, boost and modifiers.
+struct MenuContent: View {
+    @Environment(AppModel.self) private var model
+    let openMain: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let st = model.status {
+                header(st)
+                Divider().padding(.vertical, 6)
+                fans(st)
+                Divider().padding(.vertical, 6)
+                temperatures(st)
+                Divider().padding(.vertical, 6)
+                profiles(st)
+                Divider().padding(.vertical, 6)
+                boostAndModifiers(st)
+            } else {
+                unavailable
+            }
+            Divider().padding(.vertical, 6)
+            MenuRow("Open Thermal…", systemImage: "macwindow", action: openMain)
+            MenuRow("Quit Thermal", systemImage: "power") { NSApp.terminate(nil) }
+            Text("Quitting the app leaves fan control running.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 8)
+                .padding(.top, 2)
+        }
+        .padding(8)
+        .frame(width: 320)
+    }
+
+    // MARK: Sections
+
+    private func header(_ st: ThermalStatus) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(st.profileName).font(.headline)
+                Spacer()
+                if st.emergency {
+                    Label("Emergency", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.red)
+                }
+            }
+            Text(st.reason)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func fans(_ st: ThermalStatus) -> some View {
+        VStack(spacing: 6) {
+            ForEach(st.fans, id: \.index) { fan in
+                FanRow(fan: fan, pinned: st.overrides[fan.index] != nil)
+            }
+            if !st.overrides.isEmpty {
+                MenuRow("Clear manual fan settings", systemImage: "arrow.uturn.backward") { model.clearOverrides() }
+            }
+        }
+    }
+
+    private func temperatures(_ st: ThermalStatus) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(model.temp(st.hotspotSmoothed ?? st.hotspot) + (st.hotspotTrend?.arrow ?? "")).font(.title2.monospacedDigit().weight(.semibold))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("\(st.hotspotSource ?? "–") average").font(.callout)
+                    Text(trendText(st)).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 0) {
+                ForEach([("CPU", "cpu"), ("GPU", "gpu")], id: \.1) { title, g in
+                    let idle = !(st.activeGroups ?? Array(st.groups.keys)).contains(g) && g != "cpu"
+                    TempCell(title: idle ? "\(title) · idle" : title,
+                             value: model.temp(st.displayGroups?[g] ?? st.groups[g]?.mean))
+                }
+                TempCell(title: "Hot spot", value: model.temp(st.displayPeaks?["cpu"] ?? st.hotspot))
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func profiles(_ st: ThermalStatus) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle("Profile")
+            ForEach(model.config?.profiles ?? []) { p in
+                MenuRow(p.name, systemImage: p.symbol, checked: p.id == st.profileID) { model.setProfile(p.id) }
+            }
+        }
+    }
+
+    private func boostAndModifiers(_ st: ThermalStatus) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle("Boost")
+            if let left = model.boostRemaining {
+                MenuRow("Stop boost (\(formatDuration(left)) left)", systemImage: "wind") { model.boost(seconds: nil) }
+            } else {
+                HStack(spacing: 6) {
+                    ForEach([(5, "5 min"), (15, "15 min"), (60, "1 hour")], id: \.0) { minutes, title in
+                        Button(title) { model.boost(seconds: Double(minutes) * 60) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+            }
+            let modifiers = (model.config?.modifiers ?? []).filter { $0.id != BuiltIn.boost.id }
+            if !modifiers.isEmpty {
+                SectionTitle("Modifiers").padding(.top, 4)
+                ForEach(modifiers) { m in
+                    let entry = st.modifiers.first { $0.id == m.id }
+                    MenuRow(m.name + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : "" } ?? ""),
+                            systemImage: m.maxPercent != nil ? "speaker.wave.1" : "hammer",
+                            checked: model.isModifierOn(m.id)) {
+                        model.setModifier(m.id, on: !model.isModifierOn(m.id))
+                    }
+                }
+            }
+        }
+    }
+
+    private var unavailable: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Fan control unavailable", systemImage: "fan.slash").font(.headline)
+            Text(model.error ?? "Connecting…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+    }
+}
+
+// MARK: - Components
+
+struct FanRow: View {
+    @Environment(AppModel.self) private var model
+    let fan: FanStatus
+    let pinned: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "fan")
+                .foregroundStyle(fan.actualRPM > 0 ? .primary : .tertiary)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(fan.name).font(.callout)
+                    Spacer()
+                    Text(rpmText(fan.actualRPM)).font(.callout.monospacedDigit())
+                }
+                ProgressView(value: fanFraction(fan))
+                    .progressViewStyle(.linear)
+                    .tint(fan.control == "manual" ? .accentColor : .secondary)
+                Text(controlText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Menu {
+                Button("Follow profile") { model.setFan(fan.index, mode: nil) }
+                Button("macOS automatic") { model.setFan(fan.index, mode: .system) }
+                Divider()
+                ForEach([25, 50, 75, 100], id: \.self) { p in
+                    Button("\(p) %") { model.setFan(fan.index, mode: .fixed(percent: Double(p))) }
+                }
+            } label: {
+                Image(systemName: pinned ? "pin.fill" : "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private var controlText: String {
+        switch fan.control {
+        case "manual": return (pinned ? "Pinned · " : "") + fan.source
+        case "unlocking": return "Taking control…"
+        default: return "macOS automatic"
+        }
+    }
+}
+
+struct TempCell: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(value).font(.title3.monospacedDigit())
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct SectionTitle: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 2)
+    }
+}
+
+/// A menu-like row with hover highlight.
+struct MenuRow: View {
+    let title: String
+    let systemImage: String
+    var checked = false
+    let action: () -> Void
+    private let hoveringState = State(wrappedValue: false) // see MainWindow: no @State macro without Xcode
+    private var hovering: Bool { hoveringState.wrappedValue }
+
+    init(_ title: String, systemImage: String, checked: Bool = false, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.checked = checked
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage).frame(width: 16)
+                Text(title)
+                Spacer()
+                if checked { Image(systemName: "checkmark").font(.caption.bold()) }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(RoundedRectangle(cornerRadius: 5).fill(hovering ? Color.primary.opacity(0.1) : .clear))
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringState.wrappedValue = $0 }
+    }
+}
+
+/// "rising 4 °C/min", "falling 2 °C/min" or "stable".
+func trendText(_ st: ThermalStatus) -> String {
+    guard let trend = st.hotspotTrend, trend != .stable, let rate = st.hotspotRate else { return "stable" }
+    return "\(trend.rawValue) \(Int(abs(rate).rounded())) °C/min"
+}
+
+func formatDuration(_ s: Double) -> String {
+    s >= 3600 ? String(format: "%dh %02dm", Int(s) / 3600, Int(s) % 3600 / 60)
+        : s >= 60 ? String(format: "%dm %02ds", Int(s) / 60, Int(s) % 60) : "\(Int(s))s"
+}

@@ -13,6 +13,56 @@ public enum ThermalService {
     /// Menu bar style polling should leave it off.
     func status(detail: Bool, reply: @escaping (Data?) -> Void)
     func perform(_ request: Data, reply: @escaping (Data?, String?) -> Void)
+    /// Subscribes the calling connection to `ThermalClientXPC.summaryChanged` pushes and replies
+    /// with the current summary. Pushes are sent only when the summary changes meaningfully,
+    /// so an idle menu bar app costs nothing between changes.
+    func subscribe(reply: @escaping (Data?) -> Void)
+}
+
+/// Exported by clients that subscribe.
+@objc public protocol ThermalClientXPC {
+    func summaryChanged(_ summary: Data)
+}
+
+/// The few values a menu bar label needs.
+public struct ThermalSummary: Codable, Equatable, Sendable {
+    /// Smoothed hotspot (see `ThermalStatus.hotspotSmoothed`).
+    public var hotspot: Double?
+    public var hotspotSource: String?
+    public var trend: Trend?
+    public var maxRPM: Double
+    public var emergency: Bool
+    public var boosting: Bool
+    public var profileID: String
+
+    public init(hotspot: Double?, hotspotSource: String? = nil, trend: Trend? = nil, maxRPM: Double, emergency: Bool, boosting: Bool, profileID: String) {
+        self.hotspot = hotspot
+        self.hotspotSource = hotspotSource
+        self.trend = trend
+        self.maxRPM = maxRPM
+        self.emergency = emergency
+        self.boosting = boosting
+        self.profileID = profileID
+    }
+
+    public init(_ status: ThermalStatus) {
+        self.init(hotspot: status.hotspotSmoothed ?? status.hotspot, hotspotSource: status.hotspotSource, trend: status.hotspotTrend, maxRPM: status.fans.map(\.actualRPM).max() ?? 0,
+                  emergency: status.emergency, boosting: status.modifiers.contains { $0.id == "boost" },
+                  profileID: status.profileID)
+    }
+
+    /// Whether a subscriber should be told: ≥ 1 °C, ≥ 100 rpm, fans starting/stopping, or any flag.
+    public func differsMeaningfully(from old: ThermalSummary?) -> Bool {
+        guard let old else { return true }
+        if emergency != old.emergency || boosting != old.boosting || profileID != old.profileID
+            || hotspotSource != old.hotspotSource || trend != old.trend { return true }
+        if (maxRPM < 1) != (old.maxRPM < 1) || abs(maxRPM - old.maxRPM) >= 100 { return true }
+        switch (hotspot, old.hotspot) {
+        case (nil, nil): return false
+        case let (a?, b?): return abs(a - b) >= 1
+        default: return true
+        }
+    }
 }
 
 public enum ThermalRequest: Codable, Sendable {
@@ -60,12 +110,36 @@ public struct ActiveModifier: Codable, Hashable, Sendable {
     public var phase: String
     /// Seconds remaining for timed activations (boost) or the cooldown, if bounded.
     public var remaining: Double?
+    /// Cooling down: ends early once the source drops below this.
+    public var untilBelowCelsius: Double?
+    /// Cooling down: guaranteed to last at least this much longer.
+    public var minRemaining: Double?
 
-    public init(id: String, name: String, phase: String, remaining: Double?) {
+    public init(id: String, name: String, phase: String, remaining: Double?,
+                untilBelowCelsius: Double? = nil, minRemaining: Double? = nil) {
         self.id = id
         self.name = name
         self.phase = phase
         self.remaining = remaining
+        self.untilBelowCelsius = untilBelowCelsius
+        self.minRemaining = minRemaining
+    }
+
+    /// E.g. "active · 4m10s left", "cooling down until < 60 °C or 1m55s",
+    /// "cooling down · at least 12s, then until < 60 °C or 1m55s".
+    public func phaseText(temperature: (Double) -> String, duration: (Double) -> String) -> String {
+        guard phase == "cooling down" else {
+            return remaining.map { "active · \(duration($0)) left" } ?? "active"
+        }
+        var s = "cooling down"
+        if let m = minRemaining, m >= 1 { s += " · at least \(duration(m)), then" }
+        switch (untilBelowCelsius, remaining) {
+        case let (t?, r?): s += " until < \(temperature(t)) or \(duration(r))"
+        case let (t?, nil): s += " until < \(temperature(t))"
+        case let (nil, r?): s += " for \(duration(r))"
+        default: break
+        }
+        return s
     }
 }
 
@@ -79,8 +153,24 @@ public struct ThermalStatus: Codable, Sendable {
     /// Why the fans are doing what they are doing, e.g. "Balanced + Build (cooling down)".
     public var reason: String
     public var fans: [FanStatus]
-    /// Temperature of the safety/hotspot source.
+    /// Temperature of the safety/hotspot source (raw, spiky: single cores burst briefly).
     public var hotspot: Double?
+    /// Smoothed *average* of the hottest category (CPU P-cores, E-cores or GPU): what to show
+    /// people. The raw single-sensor maximum is `hotspot`.
+    public var hotspotSmoothed: Double?
+    /// Display name of the sensor group that is currently hottest, e.g. "CPU performance cores".
+    public var hotspotSource: String?
+    /// Direction of `hotspotSmoothed`, and its slope in °C/min.
+    public var hotspotTrend: Trend?
+    public var hotspotRate: Double?
+    /// Smoothed per-group temperatures for display (see `DisplayTemperatures`), and which of
+    /// those groups are powered (not gated) right now.
+    public var displayGroups: [String: Double]?
+    /// Smoothed hot spot (max) per display group.
+    public var displayPeaks: [String: Double]?
+    /// The default curve input right now (`SensorSource.typical`).
+    public var typical: Double?
+    public var activeGroups: [String]?
     public var groups: [String: GroupStat]
     /// Empty unless requested with `detail`.
     public var sensors: [SensorReading]
@@ -97,6 +187,14 @@ public struct ThermalStatus: Codable, Sendable {
         self.reason = reason
         self.fans = fans
         self.hotspot = hotspot
+        self.hotspotSmoothed = nil
+        self.hotspotSource = nil
+        self.hotspotTrend = nil
+        self.hotspotRate = nil
+        self.displayGroups = nil
+        self.displayPeaks = nil
+        self.typical = nil
+        self.activeGroups = nil
         self.groups = groups
         self.sensors = sensors
     }

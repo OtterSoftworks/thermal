@@ -63,6 +63,8 @@ final class FanDriver {
         )
     }
 
+    func actualRPM(_ i: Int) -> Double { (try? smc.readDouble("F\(i)Ac")) ?? 0 }
+
     var ftstSet: Bool { hasFtst && (try? smc.readDouble("Ftst")) == 1 }
 
     var isUnlocking: Bool { unlockStartedAt != nil }
