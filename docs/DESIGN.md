@@ -1,0 +1,252 @@
+# Fan control app: design (draft v0.1)
+
+Working name: **Draft** (`fanctl` for the CLI). Rename freely.
+
+## 1. Goals
+
+- Replaces Macs Fan Control, with every feature free: unlimited profiles, sensor-based curves, and automation.
+- Smarter control: smoothing, hysteresis and ramp limits, so fans don't "hunt" up and down.
+- Safe by default: it never runs fans below Apple's own automatic speed unless you allow that, and on any failure it hands control back to macOS.
+- Native and light: Swift and SwiftUI, a menu bar app first, under 1% CPU.
+- Scriptable: a CLI, Shortcuts (App Intents) and a hotkey to switch profiles.
+
+Non-goals for v1: Intel Macs, Windows/Boot Camp, GPU vendor tools, cloud sync.
+
+## 2. Target hardware
+
+- **Apple Silicon only** (decided). Reference machine: 16" MacBook Pro M4 Pro (Mac16,7 / MacBookPro21,4).
+  - 2 fans, "Left side" and "Right side", 1350–5777 RPM.
+  - Sensors (as Macs Fan Control shows them): 4 efficiency cores, 10 performance cores, 5 GPU clusters, power manager die, power supply, Airport, battery (two of them), Thunderbolt L/R, trackpad (two of them), SSD.
+- Intel is out of scope. The type decoder may still handle `fpe2`, but nothing is tested there.
+
+### SMC facts (Apple Silicon) to verify in Phase 0
+| Key | Meaning | Type |
+|---|---|---|
+| `FNum` | number of fans | ui8 |
+| `F{n}Ac` | actual RPM | flt |
+| `F{n}Mn` / `F{n}Mx` | min / max RPM | flt |
+| `F{n}Tg` | target RPM (write) | flt |
+| `F{n}Md` | mode 0 = auto, 1 = manual (write) | ui8 |
+| `Ftst` | "force/test" unlock, needed on M-series before manual mode sticks | ui8 |
+
+**Phase 0 findings (M4 Pro, macOS 27.2.1, read-only so far):**
+- `FNum` = 2. Both fans read Mn 1350 and Mx 5777. `F{n}Ac` = 0 at idle, because the fans stop completely.
+- `F{n}Md` reads **3** under system control (see the mode table below).
+- `Ftst` exists (ui8, 0). `F{n}Tg`/`F{n}Md` have attribute 0xd4/0xd0, which means writable.
+- The SMC has 3464 keys and roughly 100 `T*` temperature keys (flt), e.g. `TPD*`/`TRD*` near the CPU and `TB*T` for the battery.
+- HID sensors: `PMU tdie1…14` (die), `gas gauge battery`, `NAND CH0 temp`. `PMU tdev*` returns garbage (−9200 °C) and must be filtered out.
+- **Write sequence: verified 2026-12-10** (`fanctl test 0 3000 10`):
+  - In mode 3, a direct `F0Md=1` is rejected with 0x82. `Ftst=1` is required.
+  - After `Ftst=1`, `F0Md=1` was accepted on retry 50, **8.2 s after unlock**: the 3 s wait plus about 5 s of 100 ms retries.
+  - It held 3000 RPM within ±60 RPM (actual 2953–3069) for 10 s, and thermalmonitord did not override it once.
+  - Restore (`Md=0`, `Tg=0`, `Ftst=0`): the mode reads 0 at +1 s (fan spinning down, 1923 RPM). At +3 s thermalmonitord has reclaimed it (mode 3) and the fan has stopped.
+  - **Design consequences:**
+    - Unlocking takes about 8 s, so the daemon keeps `Ftst=1` for as long as *any* fan is managed, instead of toggling it per change.
+    - A boost has up to 8 s of latency only when coming from Apple Auto.
+    - "Apple Auto" profiles fully release the fans (`Ftst=0`).
+    - Fans can stop entirely under system control at idle (Ac = 0).
+
+**What the values mean.** None of this is Apple documentation. It is community reverse engineering, mainly from [agoodkind/macos-smc-fan research](https://github.com/agoodkind/macos-smc-fan/blob/main/docs/research.md), [exelban/stats `smc.swift`](https://github.com/exelban/stats/blob/master/SMC/smc.swift) and [stats#2928](https://github.com/exelban/stats/issues/2928). MFC's own docs only describe its UI: "sensor-based" means a linear ramp from a start temperature (min RPM) to a max temperature (max RPM).
+
+| `F{n}Md` | Meaning |
+|---|---|
+| 0 | Auto: the system manages the fan. This is the value we **write** to hand control back. |
+| 1 | Manual: the fan follows `F{n}Tg`. |
+| 2 | Legacy T2 forced mode, not seen on Apple Silicon. |
+| 3 | System/thermalmonitord in control. This is a **state the firmware reports**, never written. While in 3, writing 1 is rejected with SMC 0x82 unless `Ftst` = 1. |
+
+- **Take control (M3/M4):**
+  1. Try a direct write `Md=1`.
+  2. If that fails, write `Ftst=1` and wait about 3 s.
+  3. Retry `Md=1` every 100 ms, for up to 30 s (typically 3–6 s).
+  4. Write `F{n}Tg` as a little-endian `flt`.
+  M1 and M5 accept the direct write. M5 uses lowercase `F{n}md` and has no `Ftst`.
+- **Give back:** `Md=0` and `Tg=0` per fan. Write `Ftst=0` only once *all* fans are back to auto. thermalmonitord then reclaims control on its own, so the mode returns to 3.
+- **Holding control:** thermalmonitord reclaims the fans within seconds of the controlling process exiting, so a persistent root daemon must hold them. Control (and possibly `Ftst`) is lost on sleep, so the daemon re-runs the unlock after wake.
+- **Limits:** `Mn`/`Mx` are recommendations. Targets of 0 RPM, and targets above Mx, reportedly work (tested on M4 Max). We clamp to [Mn, Mx] by default and allow 0 RPM ("fans off") as an opt-in. `Tg` writes sometimes return 0x87 but still apply, so verify by reading back.
+- **MFC's helper** (`com.crystalidea.macsfancontrol.smcwrite`) is only a generic root "write key" proxy over XPC. All of its logic lived in the app.
+
+**Sensor names for M4 / M4 Pro** (from [stats `values.swift`](https://github.com/exelban/stats/blob/master/Modules/Sensors/values.swift); verify against live readings):
+| Group | SMC keys |
+|---|---|
+| CPU efficiency cores 1–4 | `Te05 Te0S Te09 Te0H` |
+| CPU performance cores 1–8 | `Tp01 Tp05 Tp09 Tp0D Tp0V Tp0Y Tp0b Tp0e`. The M4 Pro has 10 P-cores, so two keys are still to be found. |
+| GPU (M4 Pro/Max) | `Tg1U Tg1k`, plus `Tg0K Tg0L Tg0d Tg0e Tg0j Tg0k` |
+| Memory proximity | `Tm0p Tm1p Tm2p` |
+| Battery | `TB0T TB1T TB2T` |
+| HID names | `pACC/eACC/GPU MTR Temp Sensor%`, `PMU tdie%` (die), `PMGR SOC Die`, `gas gauge battery`, `NAND CH% temp`. `PMU tdev%` returns garbage here. |
+
+MFC's "CPU Core Average" / "GPU Cluster Average" are the mean of each group. We will offer mean, max and weighted.
+
+- Temperatures: a mix of SMC keys (`Tp0x`, `Te0x`, `Tg0x`… which differ per chip) and the IOHIDEventSystem thermal sensors (PMU tdie/tdev). We read both and label them with a per-chip name map.
+- Writes need **root**. Reads work as a normal user.
+- Risk: a newer macOS or chip may change the unlock sequence (`Ftst`) or `thermalmonitord` may override our values. Phase 0 exists to find out.
+
+## 3. Architecture
+
+```
+┌──────────────────────┐   XPC (Mach service)  ┌───────────────────────────┐
+│ Draft.app (user)     │ ◄───────────────────► │ draftd (root LaunchDaemon) │
+│  SwiftUI MenuBarExtra│  state stream, cmds    │  SMC read/write            │
+│  + main window       │                        │  Control loop (1 Hz)       │
+└──────────────────────┘                        │  Profile + rule engine     │
+┌──────────────────────┐                        │  Safety / watchdog         │
+│ fanctl (CLI)         │ ◄────── XPC ─────────► │  Config store (JSON)       │
+└──────────────────────┘                        └───────────────────────────┘
+          shared: SMCKit (IOKit AppleSMC), SensorKit (HID temps), Model (Codable)
+```
+
+**Why the control loop runs in the daemon:** fans keep following the curve when the UI is closed, after logout, and at the login window. The UI only shows state and edits the config.
+
+### Modules (one SwiftPM package)
+- `SMCKit`: opens `AppleSMC`, reads and writes keys, decodes types (flt, fpe2, sp78, ui8/16/32, flag), enumerates keys.
+- `Sensors`: SMC and HID temperature sources, CPU/GPU power, and a per-chip name catalog.
+- `FanCore`: the domain model (Fan, Sensor, Curve, Profile, Rule) and the pure control algorithm, unit-tested without hardware.
+- `draftd`: the daemon, which runs the loop, applies safety rules, serves XPC and persists config to `/Library/Application Support/Draft/config.json`.
+- `Draft`: the SwiftUI app.
+- `fanctl`: the CLI.
+
+## 4. Control model (the "smarter" part)
+
+Each fan has one **mode**:
+1. **Auto**: macOS controls it.
+2. **Fixed**: a set RPM or %.
+3. **Curve**: a temperature source maps to RPM through a curve.
+
+**Temperature source** can be one sensor or a *composite*: max, average or weighted across a group (e.g. "max of CPU P-cores", "max(CPU, GPU)"). This is the biggest usability gain over MFC.
+
+**Curve pipeline per tick (1 Hz, faster when it is ramping):**
+1. Read the sensors and apply an EMA smoothing filter (configurable, default τ = 5 s).
+2. Hysteresis: a falling temperature must drop ΔT (default 3 °C) below the point where it last rose before the fan slows down.
+3. Map through a piecewise-linear curve (2–8 draggable points) to the target RPM.
+4. Floor policy: `target = max(target, systemAutoRPM)` when "Never below Apple's automatic speed" is on (the default).
+5. Ramp limit: at most +X RPM/s going up (fast) and −Y RPM/s going down (slow), for a quiet spin-down.
+6. Clamp to `[F_Mn, F_Mx]`, and write only if the change is more than 50 RPM, to avoid SMC churn.
+
+## 5. Profiles, automation and workload detection
+
+What Macs Fan Control lacks or paywalls: presets, multi-point curves, composite sensors, and any automatic switching. All of these are core features here.
+
+### 5.1 Profiles
+- **Profile** = a per-fan mode/curve configuration plus a name, icon, optional hotkey, and optional **caps** (a max-RPM ceiling, e.g. for calls).
+- Unlimited profiles, duplicated in one click, imported/exported as JSON.
+- Built-in presets:
+  - *Apple Auto*: hands control back to the system.
+  - *Silent*: Auto, but capped near the minimum until 80 °C.
+  - *Balanced*: a curve on the CPU+GPU max sensor, with the floor set to auto.
+  - *Build*: early and steep, which keeps the chip out of its throttle zone.
+  - *Performance*.
+  - *Max*.
+
+### 5.2 Triggers
+Each rule is *trigger(s) → profile*, with a priority. Triggers can be combined with AND/OR.
+
+| Trigger | Detail |
+|---|---|
+| **Workload / process** | A process name or path matches **and** (optionally) its CPU% stays above N for T s. Covers the whole process tree, so `cargo` → `rustc` ×12 counts as one workload. |
+| CPU / GPU load | Total CPU% or GPU% above N for T s, regardless of which app is causing it. |
+| App frontmost / running | E.g. Blender, Final Cut, a game in fullscreen. |
+| Power | On AC, on battery, battery below N%, Low Power Mode on. |
+| Time window | E.g. 22:00–08:00. |
+| Call / meeting | Camera or microphone in use leads to a quiet profile with a cap. |
+| Clamshell / external display | Lid closed at a desk, so it can run louder. |
+| Thermal pressure | `ProcessInfo.thermalState` at serious or above. |
+| Manual | Menu bar, hotkey, CLI or Shortcut; pins a profile until cleared or timed out. |
+
+### 5.3 Workload library (built-in, editable)
+Ready-made detectors, each mapped to a suggested profile:
+- **Rust**: `cargo`, `rustc`, `rust-analyzer` (when it is above 150% CPU).
+- **Swift/Xcode**: `swift-frontend`, `swift-build`, `xcodebuild`, `clang`, `ld`, `ld64`.
+- **C/C++**: `clang`, `cc1plus`, `make`, `ninja`, `cmake`.
+- **JS/TS**: `node`, `bun` or `deno` above 150% CPU for a sustained period (`tsc`, `webpack`, `vite build`, `next build`).
+- **Go/Java**: `go build`, `compile`, `java`/`gradle` above 200%.
+- **Containers/VMs**: `com.apple.Virtualization.VirtualMachine`, `qemu-*`, Docker/OrbStack VM processes above 200%.
+- **Local AI**: `ollama`, `llama-server`, `mlx`/python above a high GPU load. GPU-weighted, so the curve source is GPU clusters.
+- **Media/3D**: `ffmpeg`, `HandBrakeCLI`, `Compressor`, `Blender`, `Final Cut Pro` export.
+- **Generic heavy**: any process above 400% CPU for 20 s ("something is working hard").
+
+Detection is done in the daemon with `proc_listpids` and `proc_pidinfo`. It samples every 2 s, computes per-process CPU deltas, and builds the parent→child tree. This costs roughly 0.1% CPU.
+
+### 5.4 Smart behaviours
+- **Pre-emptive ramp**: when a workload trigger fires, fans start ramping *before* temperatures rise. Apple's controller reacts late, and Apple Silicon throttles quietly, so cooling early keeps clocks up during a long `cargo build`.
+- **Cool-down tail**: after a workload ends, the profile is held for N s (default 45 s), then ramps down slowly. This stops on/off flapping between incremental builds.
+- **Debounce**: a trigger must stay true for T s to activate and false for T₂ s to deactivate.
+- **Rule resolution**: the highest-priority matching rule wins. Caps (e.g. *Call*) apply on top, as `min(target, cap)`. The safety override always beats caps.
+- **"Why?" transparency**: the menu bar always says, for example, *Build because cargo (rustc ×10, 870% CPU) · cool-down 32 s*.
+- **Learn mode** (later): logs which heavy processes ran unrecognized and suggests "Add `zig` as a build workload?".
+
+### 5.5 Example workflow configuration
+1. `Call` (priority 100): camera or mic in use → Silent, cap 2500 RPM.
+2. `Build` (90): the Rust, Swift, C/C++ or JS workloads → Build profile, 45 s tail.
+3. `AI` (85): the Local AI workload → Performance, curve on GPU.
+4. `Night` (50): 22:00–08:00 on battery → Silent.
+5. `Desk` (40): clamshell and on AC → Balanced+.
+6. Default → Balanced.
+
+## 6. Safety
+
+- When the daemon exits (SIGTERM, a crash via a signal handler, or uninstall), it **restores every fan to Auto** (`F{n}Md = 0`, clears `Ftst`).
+- The daemon runs a sensor sanity check every tick. If sensor reads fail or values are impossible for more than 5 s, it falls back to Auto.
+- Emergency override: if any CPU or GPU sensor reads at least the threshold (default 95 °C), fans go to max until the temperature is 10 °C below the threshold.
+- On sleep/wake, the daemon re-applies its state after wake, because the SMC resets.
+- Conflict detection: it warns if another fan controller (e.g. Macs Fan Control) has the SMC open or keeps overwriting targets.
+- XPC accepts only clients whose code signature matches our signing identity.
+
+## 7. UX
+
+**Menu bar item**
+- Configurable label: icon only, a hottest temperature, a fan RPM, or both, plus a tiny live sparkline option.
+- Popover: each fan (RPM bar plus its mode), a profile switcher (segmented control or list), the active rule ("Silent, because: on battery"), a quick boost button (Max for 5/15/60 min), and *Open Draft…*.
+
+MFC's own menu bar, for reference: an icon plus one temperature ("40°C"). Its menu offers Show app, each fan with a submenu (Auto / constant / sensor-based), presets (Automatic, Full blast), Preferences…, More, and Quit. Ours keeps that fast path (fans with inline mode menus, one-click profile list, Quit) as a native menu-style popover, and adds the "why" line and the boost timer.
+
+**Main window (sidebar navigation)**
+- **Dashboard**: live graphs (temps, RPM, power) for the last 10 min or 1 h, and a "hottest sensors" list.
+- **Fans**: per-fan cards with the mode picker and an inline curve editor. The editor shows a live operating-point dot (current temp → current RPM) and has a "Test" button that previews the curve for 30 s.
+- **Sensors**: rename, hide or favorite sensors, build composite groups, and search.
+- **Profiles**: list, duplicate, hotkey, import/export.
+- **Rules**: an ordered list with drag-to-reorder and a "currently matching" indicator.
+- **Settings**: launch at login, units (°C/°F, RPM or %), update interval, safety thresholds, helper status (install/uninstall/reinstall).
+
+**Settings parity with Macs Fan Control (from its preference panes), plus what we add**
+
+| MFC setting | Ours |
+|---|---|
+| Autostart minimized at login | Launch at login (`SMAppService.mainApp`). It always starts in the menu bar. |
+| Show icon in Dock | Same toggle, switching between `.accessory` and `.regular` activation policy. |
+| Check for updates | Not needed (personal build); maybe later via GitHub releases. |
+| Language | English first; strings live in a String Catalog so translation is possible later. |
+| Read temperatures of NVMe/SATA drives (+ external Thunderbolt) | Internal SSD through the SMC/HID sensor, and external drives through the NVMe/SMART IOKit user client. Both are toggles. |
+| eGPU temperatures | N/A on Apple Silicon. |
+| Fahrenheit | °C or °F. |
+| Precise display (45.4) | Choose 0 or 1 decimal places. |
+| Menu bar: icon style, one fan, one sensor | **Composable label**: any number of items (icon, sensor, fan RPM or %, active profile glyph, sparkline). Monochrome or colored icon; the icon can tint by temperature and spin at a speed proportional to RPM. |
+| Sensor list | Rename, hide, favorite, group, choose the sort order, and assign per-sensor alert thresholds. |
+
+
+**Extras**
+- App Intents ("Set fan profile", "Boost fans for N minutes") for Shortcuts and Siri.
+- `fanctl status | fans | sensors | set <fan> auto|<rpm>|<pct> | profile <name> | boost 15m | watch`.
+- A notification when the temperature emergency override kicks in.
+
+## 8. Build and distribution
+
+- Swift 6, SwiftUI, minimum macOS 14 (MenuBarExtra and SMAppService).
+- **No full Xcode is installed (CLI tools only)**, so the build is a SwiftPM package plus a `Scripts/bundle.sh` that assembles the `.app`, embeds the daemon and plist, and codesigns it.
+- Installing the daemon:
+  - **Chosen: personal (ad-hoc signed).** `Scripts/install-helper.sh` asks for sudo, copies `draftd` to `/Library/PrivilegedHelperTools`, and loads `/Library/LaunchDaemons/<id>.draftd.plist`. Simple and reliable.
+  - **With Apple Developer ID:** `SMAppService.daemon` registration from inside the app (approved in System Settings → Login Items), plus notarization for sharing.
+
+## 9. Phased plan
+
+| Phase | Deliverable | Exit criteria |
+|---|---|---|
+| 0. Spike | `fanctl` debug CLI: dump all SMC keys, list fans and temps; as root, set fan 0 to a fixed RPM and restore it | Confirmed write sequence on this M4 Pro / macOS 27 |
+| 1. Core | SMCKit, Sensors, FanCore with unit tests, `draftd` with XPC, safety, and install script | Fans follow a hardcoded curve; kill -9 the daemon and fans return to auto |
+| 2. App | Menu bar app with live readings, per-fan manual/auto control, and daemon status | Daily-usable replacement for basic MFC use |
+| 3. Curves and profiles | Curve editor, composite sensors, unlimited profiles, import/export | Feature parity or better than paid MFC |
+| 4. Automation | Rules engine, process/workload detector and library, call detection, cool-down tail, boost timer | `cargo build` switches to Build within 4 s and returns 45 s after it ends |
+| 5. Integrations | `fanctl` complete, App Intents/Shortcuts, global hotkeys, notifications | Profile switch from Shortcuts and the terminal |
+| 6. Polish | History graphs (persisted 24 h ring buffer), conflict detection, learn mode, icon | — |
+
+Testing note: **quit Macs Fan Control** while testing, because two controllers will fight over the SMC.

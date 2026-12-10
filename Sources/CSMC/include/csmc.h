@@ -1,0 +1,35 @@
+#pragma once
+#include <stdint.h>
+#include <IOKit/IOKitLib.h>
+
+/// Key metadata as reported by the SMC.
+typedef struct {
+    uint32_t dataSize;
+    uint32_t dataType;   // FourCC, e.g. 'flt ', 'ui8 '
+    uint8_t  attributes;
+} CSMCKeyInfo;
+
+/// Result of a single SMC call: the IOKit return code plus the SMC's own result byte.
+typedef struct {
+    kern_return_t kr;    // KERN_SUCCESS / kIOReturn*
+    uint8_t smcResult;   // 0 = OK, 0x84 = key not found, ...
+} CSMCStatus;
+
+kern_return_t csmc_open(io_connect_t *conn);
+void csmc_close(io_connect_t conn);
+
+CSMCStatus csmc_key_info(io_connect_t conn, uint32_t key, CSMCKeyInfo *info);
+/// Reads up to 32 bytes into `bytes`; `info` must come from csmc_key_info.
+CSMCStatus csmc_read(io_connect_t conn, uint32_t key, const CSMCKeyInfo *info, uint8_t bytes[32]);
+/// Writes `size` bytes (must equal the key's dataSize). Requires root.
+CSMCStatus csmc_write(io_connect_t conn, uint32_t key, const uint8_t *bytes, uint32_t size);
+CSMCStatus csmc_key_at_index(io_connect_t conn, uint32_t index, uint32_t *key);
+
+/// One thermal sensor from the IOHIDEventSystem (Apple Silicon die/PMU sensors).
+typedef struct {
+    char name[64];
+    double celsius;
+} CSMCHIDTemp;
+
+/// Fills up to `max` entries; returns the count, or -1 if the HID client could not be created.
+int csmc_hid_temperatures(CSMCHIDTemp *out, int max);
