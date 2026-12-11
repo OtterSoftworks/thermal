@@ -299,6 +299,7 @@ func runDiag(_ args: [String]) {
     case "handoff": cmdHandoff(smc)
     case "bench": cmdBench()
     case "aggr": cmdAggregates(seconds: Int(rest.first ?? "") ?? 20)
+    case "procbench": cmdProcBench()
     case "auto":
         requireRoot()
         restoreAuto(smc, fans: Array(0..<fanCount(smc)), clearFtst: true)
@@ -363,4 +364,31 @@ func cmdAggregates(seconds: Int) {
                      gpu.map(\.celsius).max() ?? .nan, gpuOdd))
         sleepInterruptibly(1)
     }
+}
+
+
+/// `fanctl diag procbench`: cost of one process scan + workload detection.
+func cmdProcBench() {
+    let sampler = ProcessSampler()
+    var detector = WorkloadDetector()
+    let rules = BuiltIn.workloads
+    var scanNs: UInt64 = 0, detectNs: UInt64 = 0, n = 0
+    let usage0 = rusageCPU()
+    for i in 0..<50 {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let samples = sampler.sample()
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        detector.update(samples, rules: rules, now: Double(i) * 2)
+        let t2 = DispatchTime.now().uptimeNanoseconds
+        scanNs += t1 - t0; detectNs += t2 - t1; n = samples.count
+    }
+    let cpu = rusageCPU() - usage0
+    print(String(format: "%d processes: scan %.2f ms, detect %.2f ms, total CPU %.2f ms per scan",
+                 n, Double(scanNs) / 50e6, Double(detectNs) / 50e6, cpu / 50 * 1000))
+}
+
+private func rusageCPU() -> Double {
+    var u = rusage()
+    getrusage(RUSAGE_SELF, &u)
+    return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
 }

@@ -11,7 +11,8 @@ import ThermalCore
 /// - status is built only when a client asks; the full 310-sensor read only on request.
 final class Daemon {
     static let activeInterval = 1.0
-    static let idleInterval = 3.0
+    /// 2 s so workload detection (which scans on each tick, ~0.5 ms) reacts within ~4 s.
+    static let idleInterval = 2.0
     // Engage delay, release grace and ramp-down rate live in config.timing (Timing).
     private let driver: FanDriver
     private let sensors: SensorReader
@@ -26,6 +27,8 @@ final class Daemon {
     private var overrides: [Int: FanMode] = [:]
     /// Manually switched modifiers: id → expiry (reference-date seconds), or nil for "until off".
     private var manualModifiers: [String: Double?] = [:]
+    /// Last known triggers per modifier, so a cooling-down modifier still says what switched it on.
+    private var lastTriggers: [String: [String]] = [:]
 
     private var lastCommands: [FanCommand]
     private var retrying = false
@@ -52,6 +55,14 @@ final class Daemon {
     /// per group keeps the shown value *and* its named source stable.
     private var displayTemps = DisplayTemperatures()
     private var rampDown = RampDownLimiter()
+    private let processes = ProcessSampler()
+    private var detector = WorkloadDetector()
+    private var lastScan = -Double.infinity
+    private var scanning = false
+    private var scanGate = ScanGate()
+    private let system = SystemContext()
+    private var ruleEngine = RuleEngine()
+    private var ruleResult: RuleEngine.Result?
     private var last: TickState?
 
     /// Subscribed clients (menu bar apps) and the summary they were last sent.
@@ -85,6 +96,8 @@ final class Daemon {
     // MARK: Lifecycle
 
     func start() {
+        // Power source, Low Power Mode and thermal pressure changes re-evaluate rules at once.
+        system.onChange = { [weak self] in self?.tick() }
         // Clean slate: a previous instance may have crashed while holding the fans.
         driver.releaseAll(reason: "startup")
         let t = DispatchSource.makeTimerSource(queue: .main)
@@ -129,13 +142,46 @@ final class Daemon {
 
         // Expire timed manual modifiers, then update the stack (including cooldowns).
         manualModifiers = manualModifiers.filter { _, until in until.map { $0 > now } ?? true }
-        let entries = tracker.update(triggered: Set(manualModifiers.keys), modifiers: config.modifiers,
+        if now - lastScan >= Daemon.idleInterval - 0.2 {
+            lastScan = now
+            let before = detector.activeModifiers
+            let rules = config.effectiveWorkloads
+            // Gate: one cheap system call. Scan only when machine-wide CPU is clearly above its
+            // learned background level, or a rule is being tracked (a scan as root costs
+            // several ms; scanning every 2 s measured 0.38–0.47 % CPU).
+            let open = scanGate.shouldScan(machineCPU: processes.systemCPUPercent(),
+                                           lowestThreshold: WorkloadDetector.lowestThreshold(rules),
+                                           tracking: detector.isTracking, now: now)
+            if open {
+                if !scanning { detector.resetBaseline(); scanning = true }
+                detector.update(processes.sample(), rules: rules, now: now)
+            } else if scanning {
+                scanning = false
+                detector.update([], rules: rules, now: now) // lets any pending release finish
+            }
+            let after = detector.activeModifiers
+            if after != before {
+                for id in after.subtracting(before) {
+                    let why = detector.matches.values.filter { $0.active && $0.modifier == id }.map(\.summary)
+                    Log.info("workload → \(id) on (\(why.joined(separator: "; ")))")
+                }
+                for id in before.subtracting(after) { Log.info("workload → \(id) off, cooldown starts") }
+            }
+        }
+        let rules = ruleEngine.evaluate(config.effectiveRules, context: system.update(now: now), now: Date())
+        if rules.matching != ruleResult?.matching {
+            Log.info("rules matching: \(rules.matching.isEmpty ? "none" : rules.matching.joined(separator: ", "))"
+                     + (rules.profile.map { " → profile \($0)" } ?? ""))
+        }
+        ruleResult = rules
+        let detected = detector.activeModifiers.union(rules.modifiers).filter { config.modifier($0) != nil }
+        let entries = tracker.update(triggered: Set(manualModifiers.keys).union(detected), modifiers: config.modifiers,
                                      temperature: temperature, now: now)
-        let effect = ModifierEffect.combine(entries.map(\.modifier))
+        let effect = ModifierEffect.combine(entries)
 
         let hotspot = snapshot.value(config.safety.source)
         let inEmergency = emergency.update(temperature: hotspot, safety: config.safety)
-        let profile = config.profile(config.activeProfile) ?? BuiltIn.balanced
+        let profile = rules.profile.flatMap { config.profile($0) } ?? config.profile(config.activeProfile) ?? BuiltIn.balanced
 
         var commands = (0..<driver.count).map { i in
             controllers[i].step(mode: overrides[i] ?? profile.mode(forFan: i), effect: effect,
@@ -279,6 +325,7 @@ final class Daemon {
         case .setProfile(let id):
             guard config.profile(id) != nil else { throw DaemonError("unknown profile '\(id)'") }
             config.activeProfile = id
+            ruleEngine.userPickedProfile(whileRuleActive: ruleResult?.profile != nil)
             ConfigStore.save(config)
             Log.info("profile → \(id)")
         case .setFanOverride(let fan, let mode):
@@ -299,6 +346,8 @@ final class Daemon {
             Log.info("modifier \(id) → \(on ? "on" : "off")\(seconds.map { " for \(Int($0)) s" } ?? "")")
         case .getConfig:
             return try ThermalJSON.encoder(pretty: true).encode(config)
+        case .setUserContext(let user):
+            system.setUser(user)
         case .putConfig(let new):
             guard !new.profiles.isEmpty, new.profile(new.activeProfile) != nil else {
                 throw DaemonError("config must contain its active profile")
@@ -342,6 +391,20 @@ final class Daemon {
     private func makeStatus(snapshot: SensorSnapshot, profile: Profile, entries: [ModifierTracker.Entry],
                             hotspot: Double?, emergency: Bool, now: Double, includeSensors: Bool) -> ThermalStatus {
         let mods = entries.map { e -> ActiveModifier in
+            var m = activeModifier(e, now: now)
+            let why = detector.matches.values.filter { $0.active && $0.modifier == e.modifier.id }.map(\.summary)
+            if !why.isEmpty { m.because = why.joined(separator: "; ") }
+            var t: [String] = []
+            if manualModifiers[e.modifier.id] != nil { t.append("manual") }
+            if detector.activeModifiers.contains(e.modifier.id) { t.append("detected") }
+            for r in config.effectiveRules where ruleResult?.matching.contains(r.id) == true {
+                if case .modifier(let id) = r.action, id == e.modifier.id { t.append("rule:" + r.name) }
+            }
+            if !t.isEmpty { lastTriggers[e.modifier.id] = t }
+            m.triggers = t.isEmpty ? lastTriggers[e.modifier.id] : t
+            return m
+        }
+        func activeModifier(_ e: ModifierTracker.Entry, now: Double) -> ActiveModifier {
             switch e.phase {
             case .active:
                 let until = manualModifiers[e.modifier.id] ?? nil
@@ -370,16 +433,30 @@ final class Daemon {
         }
 
         var reason = profile.name
+        if let rule = ruleResult?.profileRule { reason += " (rule: \(rule.name))" }
         if !overrides.isEmpty { reason += " + manual override" }
-        for m in mods { reason += " + \(m.name)\(m.phase == "active" ? "" : " (cooling down)")" }
+        for m in mods {
+            reason += " + \(m.name)\(m.phase == "active" ? "" : " (cooling down)")"
+            if let why = m.because, m.phase == "active" { reason += " because \(why)" }
+        }
         if emergency { reason = "EMERGENCY (\(String(format: "%.0f", hotspot ?? 0)) °C) — \(reason)" }
         if driver.isUnlocking { reason += " · taking control…" }
         if let note = transitionNote { reason += " · \(note)" }
 
-        return ThermalStatus(time: Date(), profileID: profile.id, profileName: profile.name, modifiers: mods,
-                             overrides: overrides, emergency: emergency, reason: reason, fans: fans,
-                             hotspot: hotspot, groups: snapshot.groupStats,
-                             sensors: includeSensors ? snapshot.readings : [])
+        var status = ThermalStatus(time: Date(), profileID: profile.id, profileName: profile.name, modifiers: mods,
+                                   overrides: overrides, emergency: emergency, reason: reason, fans: fans,
+                                   hotspot: hotspot, groups: snapshot.groupStats,
+                                   sensors: includeSensors ? snapshot.readings : [])
+        status.workloads = detector.matches.values.sorted { $0.cpuPercent > $1.cpuPercent }
+        status.matchingRules = ruleResult?.matching
+        status.profileRule = ruleResult?.profileRule?.name
+        let ctx = system.context
+        let fresh = RuleEngine.userContextFresh(ctx, now: Date())
+        status.conditionHolds = Dictionary(config.effectiveRules.map { r in
+            (r.id, r.conditions.map { AutomationRule.holds($0, in: ctx, userContextFresh: fresh) })
+        }, uniquingKeysWith: { a, _ in a })
+        status.defaultProfileID = config.activeProfile
+        return status
     }
 
     private func describe(_ mode: FanMode) -> String {

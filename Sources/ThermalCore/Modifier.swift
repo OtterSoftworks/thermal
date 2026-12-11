@@ -60,6 +60,18 @@ public struct ModifierEffect: Equatable, Sendable {
 
     public init() {}
 
+    /// Combines tracked entries. A cooling-down modifier keeps only what raises the fans: its cap
+    /// is lifted the moment it stops being active (the cooldown exists to let the Mac cool, which
+    /// a cap would work against).
+    public static func combine(_ entries: [ModifierTracker.Entry]) -> ModifierEffect {
+        combine(entries.map { e in
+            guard case .coolingDown = e.phase else { return e.modifier }
+            var m = e.modifier
+            m.maxPercent = nil
+            return m
+        })
+    }
+
     public static func combine(_ modifiers: [Modifier]) -> ModifierEffect {
         var e = ModifierEffect()
         for m in modifiers {
@@ -75,6 +87,18 @@ public struct ModifierEffect: Equatable, Sendable {
 
     /// True when the effect raises fan speed, so a fan left to macOS must be taken over.
     public var raisesSpeed: Bool { curveOffset > 0 || addPercent > 0 || minPercent > 0 }
+
+    /// The steady-state output of `curve` at `celsius` under this effect, exactly as the
+    /// controller computes it (without smoothing, hysteresis and ramp limits). nil means the fan
+    /// is left to macOS. Used for the effective-curve overlay in the app.
+    public func effectivePercent(_ curve: Curve, at celsius: Double) -> Double? {
+        // Mirrors FanControlState.step (step 3).
+        let t = celsius + curveOffset
+        if t < curve.startCelsius && !raisesSpeed {
+            return curve.below == .system ? nil : apply(to: 0)
+        }
+        return apply(to: curve.percent(at: t))
+    }
 
     /// Applies the effect to a curve/fixed output percentage (before ramp limiting).
     public func apply(to percent: Double) -> Double {
@@ -116,6 +140,9 @@ public struct ModifierTracker: Sendable {
             let next: Phase?
             if triggered.contains(m.id) {
                 if case .active(let since)? = phases[m.id] { next = .active(since: since) } else { next = .active(since: now) }
+            } else if !m.raisesSpeed {
+                // Nothing to cool down from: a cap (or a no-op) ends the moment its trigger does.
+                next = nil
             } else {
                 switch phases[m.id] {
                 case .active?:
@@ -141,4 +168,9 @@ public struct ModifierTracker: Sendable {
         if let target = c.untilBelowCelsius, let t = temperature(c.source), t < target { return true }
         return false
     }
+}
+
+extension Modifier {
+    /// True when it raises fan speed in any way (offset, raise, floor). Only these have a cooldown.
+    public var raisesSpeed: Bool { curveOffset > 0 || addPercent > 0 || minPercent > 0 }
 }

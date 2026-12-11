@@ -62,6 +62,7 @@ struct MenuContent: View {
             ForEach(st.fans, id: \.index) { fan in
                 FanRow(fan: fan, pinned: st.overrides[fan.index] != nil)
             }
+            if st.fans.count > 1 { FanLockRow() }
             if !st.overrides.isEmpty {
                 MenuRow("Clear manual fan settings", systemImage: "arrow.uturn.backward") { model.clearOverrides() }
             }
@@ -119,7 +120,7 @@ struct MenuContent: View {
                 SectionTitle("Modifiers").padding(.top, 4)
                 ForEach(modifiers) { m in
                     let entry = st.modifiers.first { $0.id == m.id }
-                    MenuRow(m.name + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : "" } ?? ""),
+                    MenuRow(m.name + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : ($0.because.map { " · " + $0 } ?? "") } ?? ""),
                             systemImage: m.maxPercent != nil ? "speaker.wave.1" : "hammer",
                             checked: model.isModifierOn(m.id)) {
                         model.setModifier(m.id, on: !model.isModifierOn(m.id))
@@ -261,4 +262,25 @@ func trendText(_ st: ThermalStatus) -> String {
 func formatDuration(_ s: Double) -> String {
     s >= 3600 ? String(format: "%dh %02dm", Int(s) / 3600, Int(s) % 3600 / 60)
         : s >= 60 ? String(format: "%dm %02ds", Int(s) / 60, Int(s) % 60) : "\(Int(s))s"
+}
+
+/// "Locked together" state of the fans, with a one-click toggle.
+struct FanLockRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let locked = model.fansLocked
+        HStack(spacing: 6) {
+            Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+                .foregroundStyle(locked ? Color.secondary : Color.orange)
+            Text(locked ? "Fans locked together" : "Fans controlled independently")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button(locked ? "Unlock" : "Lock together") { model.setFansLocked(!locked) }
+                .buttonStyle(.link).font(.caption)
+                .help(locked ? "Give each fan its own setting in the active profile (edit them under Profiles)"
+                             : "Both fans use the left fan's setting again")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 2)
+    }
 }

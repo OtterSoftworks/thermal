@@ -4,55 +4,36 @@ import SwiftUI
 import ThermalCore
 import UniformTypeIdentifiers
 
-// MARK: - Profiles page
+// MARK: - Control page
 
-/// Profiles list + editor. Edits happen on a draft and are sent to the daemon on Save, so a
-/// half-dragged curve never drives the fans.
-struct ProfilesPage: View {
+/// One place for everything that decides the fans: base profiles, the modifiers stacked on top,
+/// the workload detection and the rules that switch them. Left: collapsible categories (like
+/// Sensors), filtered by the universal search. Right: the selected item. Top: what is driving
+/// the fans right now. Profile edits happen on a draft and reach the daemon only on Save.
+struct ControlPage: View {
     @Environment(AppModel.self) private var model
     // No @State macro without Xcode (see MainWindow).
     private let selectionState = State<String?>(wrappedValue: nil)
     private var selection: String? { selectionState.wrappedValue }
     private let errorState = State<String?>(wrappedValue: nil)
+    private let collapsedState = State<Set<String>>(wrappedValue: [])
+
+    /// Selection tags: "p:<profile>", "m:<modifier>", "r:<rule>".
+    private var selected: String { selection ?? "p:" + (model.status?.profileID ?? "balanced") }
+    private var selectedProfileID: String? { selected.hasPrefix("p:") ? String(selected.dropFirst(2)) : nil }
 
     var body: some View {
-        let profiles = model.config?.profiles ?? []
-        let selectedID = selection ?? model.status?.profileID
-        HSplitView {
-            VStack(spacing: 0) {
-                List(selection: selectionState.projectedValue) {
-                    Section("Built-in") {
-                        ForEach(profiles.filter { isBuiltIn($0.id) }) { row($0) }
-                    }
-                    let custom = profiles.filter { !isBuiltIn($0.id) }
-                    if !custom.isEmpty {
-                        Section("Yours") { ForEach(custom) { row($0) } }
-                    }
+        VStack(spacing: 0) {
+            NowDrivingStrip { selectionState.wrappedValue = $0 }
+            Divider()
+            HSplitView {
+                VStack(spacing: 0) {
+                    list
+                    Divider()
+                    profileActions
                 }
-                Divider()
-                HStack(spacing: 4) {
-                    Button { duplicate(selectedID) } label: { Image(systemName: "plus.square.on.square") }
-                        .help("Duplicate the selected profile")
-                    Button { delete(selectedID) } label: { Image(systemName: "minus") }
-                        .help("Delete (your own profiles only, not the active one)")
-                        .disabled(selectedID.map { isBuiltIn($0) || $0 == model.status?.profileID } ?? true)
-                    Spacer()
-                    Menu {
-                        Button("Import profile…") { importProfile() }
-                        Button("Export selected profile…") { exportProfile(selectedID) }
-                    } label: { Image(systemName: "square.and.arrow.up.on.square") }
-                        .menuStyle(.borderlessButton).fixedSize()
-                }
-                .buttonStyle(.borderless)
-                .padding(6)
-            }
-            .frame(minWidth: 190, maxWidth: 250)
-
-            if let id = selectedID, let p = profiles.first(where: { $0.id == id }) {
-                ProfileEditor(stored: p, error: errorState.projectedValue)
-                    .id(p) // fresh draft whenever the stored profile changes (switch or save)
-            } else {
-                ContentUnavailableView("Select a profile", systemImage: "slider.horizontal.3")
+                .frame(minWidth: 230, maxWidth: 300)
+                detail.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .alert("Couldn't save", isPresented: Binding(get: { errorState.wrappedValue != nil },
@@ -61,15 +42,140 @@ struct ProfilesPage: View {
         } message: { Text(errorState.wrappedValue ?? "") }
     }
 
-    private func row(_ p: Profile) -> some View {
-        HStack {
-            Label(p.name, systemImage: p.symbol)
-            Spacer()
-            if p.id == model.status?.profileID {
-                Text("active").font(.caption).foregroundStyle(.secondary)
+    // MARK: List
+
+    private func expanded(_ id: String) -> Binding<Bool> {
+        Binding(
+            get: { !model.search.isEmpty || !collapsedState.wrappedValue.contains(id) },
+            set: { open in
+                if open { collapsedState.wrappedValue.remove(id) } else { collapsedState.wrappedValue.insert(id) }
+            })
+    }
+
+    private var list: some View {
+        let q = model.search
+        let c = model.config
+        let modName = { (id: String) in c?.modifier(id)?.name ?? id }
+        let profName = { (id: String) in c?.profile(id)?.name ?? id }
+        let profiles = (c?.profiles ?? []).filter { searchMatches(q, profileSearchFields($0)) }
+        let builtIn = profiles.filter { isBuiltIn($0.id) }, own = profiles.filter { !isBuiltIn($0.id) }
+        let allWorkloads = c?.effectiveWorkloads ?? []
+        // A modifier matches on its own text or on any workload that triggers it.
+        let mods = (c?.modifiers ?? []).filter { m in
+            searchMatches(q, AutomationSearch.fields(m))
+                || allWorkloads.contains { $0.modifier == m.id && searchMatches(q, AutomationSearch.fields($0, modifierName: m.name)) }
+        }
+        let rules = (c?.effectiveRules ?? [])
+            .filter { searchMatches(q, AutomationSearch.fields($0, profileName: profName, modifierName: modName)) }
+            .sorted { $0.priority > $1.priority }
+        let matching = Set(model.status?.matchingRules ?? [])
+        let onMods = Set(model.status?.modifiers.map(\.id) ?? [])
+
+        return List(selection: selectionState.projectedValue) {
+            if !builtIn.isEmpty || !own.isEmpty {
+                Section(isExpanded: expanded("profiles")) {
+                    ForEach(builtIn + own) { p in
+                        ListRow(title: p.name, symbol: p.symbol, dim: false,
+                                status: p.id == model.status?.profileID ? "active" : nil,
+                                note: isBuiltIn(p.id) ? nil : "yours")
+                            .tag("p:" + p.id)
+                    }
+                } header: { SectionHeader(title: "Profiles", detail: "base · one at a time") }
+            }
+            if !mods.isEmpty {
+                Section(isExpanded: expanded("modifiers")) {
+                    ForEach(mods) { m in
+                        ListRow(title: m.name, symbol: m.maxPercent != nil ? "speaker.wave.1" : "plus.square.on.square",
+                                dim: false, status: onMods.contains(m.id) ? "on" : nil,
+                                note: triggerNote(m, workloads: allWorkloads, rules: c?.effectiveRules ?? []))
+                            .tag("m:" + m.id)
+                    }
+                } header: { SectionHeader(title: "Modifiers", detail: "stack on the profile") }
+            }
+            if !rules.isEmpty {
+                Section(isExpanded: expanded("rules")) {
+                    ForEach(rules) { r in
+                        ListRow(title: r.name, symbol: "wand.and.stars", dim: !r.enabled,
+                                status: matching.contains(r.id) ? "matching" : nil, note: nil)
+                            .tag("r:" + r.id)
+                    }
+                } header: { SectionHeader(title: "Rules", detail: "\(rules.filter(\.enabled).count) of \(rules.count) on") }
             }
         }
-        .tag(p.id)
+        .listStyle(.sidebar)
+    }
+
+    private var profileActions: some View {
+        let id = selectedProfileID
+        return HStack(spacing: 4) {
+            Button { duplicate(id) } label: { Image(systemName: "plus.square.on.square") }
+                .help("Duplicate the selected profile").disabled(id == nil)
+            Button { delete(id) } label: { Image(systemName: "minus") }
+                .help("Delete (your own profiles only, not the active one)")
+                .disabled(id.map { isBuiltIn($0) || $0 == model.status?.profileID } ?? true)
+            Button { newRule() } label: { Image(systemName: "wand.and.stars") }
+                .help("New automation rule")
+            Spacer()
+            Menu {
+                Button("Import profile…") { importProfile() }
+                Button("Export selected profile…") { exportProfile(id) }.disabled(id == nil)
+            } label: { Image(systemName: "square.and.arrow.up.on.square") }
+                .menuStyle(.borderlessButton).fixedSize()
+        }
+        .buttonStyle(.borderless)
+        .padding(6)
+    }
+
+    // MARK: Detail
+
+    @ViewBuilder private var detail: some View {
+        let key = String(selected.dropFirst(2))
+        let c = model.config
+        switch selected.prefix(2) {
+        case "p:":
+            if let p = c?.profile(key) {
+                ProfileEditor(stored: p, error: errorState.projectedValue)
+                    .id(p) // fresh draft whenever the stored profile changes (switch or save)
+                    .environment(\.curveOverlay, activeOverlay(for: p))
+            } else { placeholder }
+        case "m:":
+            if let m = c?.modifier(key) {
+                ModifierDetail(modifier: m, error: errorState.projectedValue) { selectionState.wrappedValue = $0 }.id(m)
+            } else { placeholder }
+        case "r:":
+            if let r = c?.effectiveRules.first(where: { $0.id == key }) {
+                RuleDetail(rule: r, error: errorState.projectedValue) { selectionState.wrappedValue = $0.isEmpty ? nil : $0 }.id(r)
+            } else { placeholder }
+        default:
+            placeholder
+        }
+    }
+
+    private func newRule() {
+        let r = AutomationRule(id: "rule-" + UUID().uuidString.prefix(8).lowercased(), name: "New rule", enabled: false,
+                               priority: 50, conditions: [.onBattery], action: .profile(BuiltIn.silent.id))
+        save { $0.rules = $0.effectiveRules + [r] }
+        selectionState.wrappedValue = "r:" + r.id
+    }
+
+    /// "auto" when detection or a rule can switch the modifier on.
+    private func triggerNote(_ m: Modifier, workloads: [WorkloadRule], rules: [AutomationRule]) -> String? {
+        let w = workloads.filter { $0.modifier == m.id && $0.enabled }.count
+        let r = rules.filter { if case .modifier(let id) = $0.action { return id == m.id && $0.enabled } else { return false } }.count
+        return w + r > 0 ? "auto" : nil
+    }
+
+    private var placeholder: some View {
+        ContentUnavailableView("Select something on the left", systemImage: "slider.horizontal.3")
+    }
+
+    /// The active modifiers' effect on the profile that is driving the fans.
+    private func activeOverlay(for p: Profile) -> CurveOverlay? {
+        guard p.id == model.status?.profileID else { return nil }
+        let mods = model.modifiersInEffect()
+        let effect = ModifierEffect.combine(mods)
+        guard effect != ModifierEffect() else { return nil }
+        return CurveOverlay(effect: effect, label: "with " + mods.map(\.name).joined(separator: " + "))
     }
 
     private func isBuiltIn(_ id: String) -> Bool { BuiltIn.profiles.contains { $0.id == id } }
@@ -86,13 +192,13 @@ struct ProfilesPage: View {
         copy.id = "custom-" + UUID().uuidString.prefix(8).lowercased()
         copy.name = uniqueName(p.name + " copy")
         save { $0.profiles.append(copy) }
-        selectionState.wrappedValue = copy.id
+        selectionState.wrappedValue = "p:" + copy.id
     }
 
     private func delete(_ id: String?) {
         guard let id, !isBuiltIn(id), id != model.status?.profileID else { return }
         save { $0.profiles.removeAll { $0.id == id } }
-        selectionState.wrappedValue = model.status?.profileID
+        selectionState.wrappedValue = nil
     }
 
     private func uniqueName(_ base: String) -> String {
@@ -124,7 +230,7 @@ struct ProfilesPage: View {
             p.id = "custom-" + UUID().uuidString.prefix(8).lowercased() // never overwrite an existing one
             p.name = uniqueName(p.name)
             save { $0.profiles.append(p) }
-            selectionState.wrappedValue = p.id
+            selectionState.wrappedValue = "p:" + p.id
         } catch {
             errorState.wrappedValue = "Not a Thermal profile: \(error.localizedDescription)"
         }
@@ -158,12 +264,11 @@ struct ProfileEditor: View {
                     header
                     linkToggle
                     if draft.fans.count <= 1 {
-                        FanModeEditor(title: "All fans", mode: modeBinding(0), liveFan: model.status?.fans.first,
-                                      isActive: isActive)
+                        FanModeEditor(title: "All fans", mode: modeBinding(0), fanIndex: 0, isActive: isActive)
                     } else {
                         ForEach(0..<fanCount, id: \.self) { i in
                             FanModeEditor(title: fanName(i), mode: modeBinding(i),
-                                          liveFan: model.status?.fans.first { $0.index == i }, isActive: isActive)
+                                          fanIndex: i, isActive: isActive)
                         }
                     }
                 }
@@ -271,7 +376,7 @@ struct FanModeEditor: View {
     @Environment(AppModel.self) private var model
     let title: String
     @Binding var mode: FanMode
-    let liveFan: FanStatus?
+    let fanIndex: Int
     let isActive: Bool
 
     private enum Kind: String, CaseIterable, Identifiable {
@@ -315,12 +420,12 @@ struct FanModeEditor: View {
                         Slider(value: Binding(get: { p }, set: { mode = .fixed(percent: $0.rounded()) }), in: 0...100, step: 5)
                         Text("\(Int(p)) %").monospacedDigit().frame(width: 48, alignment: .trailing)
                     }
-                    if let f = liveFan {
-                        Text("≈ \(Int(rpm(forPercent: p, min: f.minRPM, max: f.maxRPM))) rpm")
+                    if let r = model.fanRanges[fanIndex] {
+                        Text("≈ \(Int(rpm(forPercent: p, min: r.lowerBound, max: r.upperBound))) rpm")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 case .curve(let c):
-                    CurveEditor(curve: Binding(get: { c }, set: { mode = .curve($0) }), liveFan: liveFan, isActive: isActive)
+                    CurveEditor(curve: Binding(get: { c }, set: { mode = .curve($0) }), fanIndex: fanIndex, isActive: isActive)
                 }
             }
             .padding(6)
@@ -332,10 +437,30 @@ struct FanModeEditor: View {
 
 // MARK: - Curve
 
+/// What the curve chart overlays: the effective curve under these modifiers.
+struct CurveOverlay: Equatable {
+    var effect: ModifierEffect
+    /// E.g. "with Build, Heavy work" or "if Build were on".
+    var label: String
+}
+
+private struct CurveOverlayKey: EnvironmentKey {
+    static let defaultValue: CurveOverlay? = nil
+}
+
+extension EnvironmentValues {
+    var curveOverlay: CurveOverlay? {
+        get { self[CurveOverlayKey.self] }
+        set { self[CurveOverlayKey.self] = newValue }
+    }
+}
+
 struct CurveEditor: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.curveOverlay) private var overlay
+    static let overlayTemps: [Double] = Array(stride(from: 30.0, through: 105, by: 1))
     @Binding var curve: Curve
-    let liveFan: FanStatus?
+    let fanIndex: Int
     let isActive: Bool
     private let draggingState = State<Int?>(wrappedValue: nil)
     private let advancedState = State(wrappedValue: false)
@@ -345,6 +470,13 @@ struct CurveEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             chart.frame(height: 260)
+            if let overlay {
+                HStack(spacing: 6) {
+                    Rectangle().fill(Color.orange).frame(width: 18, height: 2)
+                    Text("Effective curve \(overlay.label)").font(.caption).foregroundStyle(.orange)
+                    Text(OverlayText.describe(overlay.effect)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Text("Drag points to change the curve. Click empty space to add a point; right-click a point to remove it.")
                 .font(.caption).foregroundStyle(.secondary)
 
@@ -403,11 +535,6 @@ struct CurveEditor: View {
     private func display(_ c: Double) -> Double { model.useFahrenheit ? c * 9 / 5 + 32 : c }
     private func celsius(fromDisplay v: Double) -> Double { model.useFahrenheit ? (v - 32) * 5 / 9 : v }
 
-    private var liveInput: Double? {
-        guard let st = model.status else { return nil }
-        return curve.source == .hotspot ? st.hotspot : (st.typical ?? st.hotspot)
-    }
-
     private var chart: some View {
         let pts = sortedPoints
         let lo = display(Self.tempRange.lowerBound), hi = display(Self.tempRange.upperBound)
@@ -422,13 +549,30 @@ struct CurveEditor: View {
                     }
             }
             ForEach(pts, id: \.index) { item in
-                LineMark(x: .value("Temperature", display(item.point.celsius)), y: .value("Fan", item.point.percent))
+                LineMark(x: .value("Temperature", display(item.point.celsius)), y: .value("Fan", item.point.percent),
+                         series: .value("Line", "profile"))
                     .interpolationMethod(.linear)
             }
             if let last = pts.last {
-                LineMark(x: .value("Temperature", display(last.point.celsius)), y: .value("Fan", last.point.percent))
-                LineMark(x: .value("Temperature", hi), y: .value("Fan", last.point.percent))
+                LineMark(x: .value("Temperature", display(last.point.celsius)), y: .value("Fan", last.point.percent),
+                         series: .value("Line", "tail"))
+                LineMark(x: .value("Temperature", hi), y: .value("Fan", last.point.percent),
+                         series: .value("Line", "tail"))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            }
+            if let overlay {
+                // Effective curve: the profile as the modifiers reshape it (same math as the
+                // controller), with the difference shaded.
+                ForEach(Self.overlayTemps, id: \.self) { t in
+                    let base = t < curve.startCelsius ? 0 : curve.percent(at: t)
+                    let eff = overlay.effect.effectivePercent(curve, at: t) ?? 0
+                    AreaMark(x: .value("Temperature", display(t)), yStart: .value("Fan", base), yEnd: .value("Fan", eff),
+                             series: .value("Line", "delta"))
+                        .foregroundStyle(Color.orange.opacity(0.15))
+                    LineMark(x: .value("Temperature", display(t)), y: .value("Fan", eff), series: .value("Line", "effective"))
+                        .foregroundStyle(Color.orange)
+                        .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                }
             }
             ForEach(pts, id: \.index) { item in
                 PointMark(x: .value("Temperature", display(item.point.celsius)), y: .value("Fan", item.point.percent))
@@ -441,18 +585,6 @@ struct CurveEditor: View {
                         }
                     }
             }
-            if let t = liveInput {
-                RuleMark(x: .value("Now", display(min(max(t, Self.tempRange.lowerBound), Self.tempRange.upperBound))))
-                    .foregroundStyle(.orange.opacity(0.6))
-                    .annotation(position: .top, alignment: .leading) {
-                        Text("now \(model.temp(t))").font(.caption2).foregroundStyle(.orange)
-                    }
-                if isActive, let f = liveFan, f.control == "manual", f.maxRPM > f.minRPM {
-                    PointMark(x: .value("Now", display(t)),
-                              y: .value("Fan", max(0, (f.actualRPM - f.minRPM) / (f.maxRPM - f.minRPM) * 100)))
-                        .foregroundStyle(.orange).symbolSize(120)
-                }
-            }
         }
         .chartXScale(domain: lo...hi)
         .chartYScale(domain: 0...100)
@@ -460,6 +592,11 @@ struct CurveEditor: View {
         .chartYAxisLabel("fan % of range")
         .chartOverlay { proxy in
             GeometryReader { geo in
+                // Live marker in its own view: only it redraws on each status update.
+                LiveCurveMarker(proxy: proxy, plotFrame: proxy.plotFrame.map { geo[$0] } ?? .zero,
+                                useHotspot: curve.source == .hotspot, fanIndex: fanIndex, isActive: isActive,
+                                range: Self.tempRange, display: display)
+                    .allowsHitTesting(false)
                 Rectangle().fill(.clear).contentShape(Rectangle())
                     .gesture(dragGesture(proxy: proxy, geo: geo))
                     .onTapGesture { location in addPoint(at: location, proxy: proxy, geo: geo) }
@@ -549,8 +686,8 @@ struct CurveEditor: View {
                                 in: 0...100, step: 5) {
                             Text("\(Int(item.point.percent)) %").monospacedDigit().frame(width: 48, alignment: .trailing)
                         }
-                        if let f = liveFan {
-                            Text("≈ \(Int(rpm(forPercent: item.point.percent, min: f.minRPM, max: f.maxRPM))) rpm")
+                        if let r = model.fanRanges[fanIndex] {
+                            Text("≈ \(Int(rpm(forPercent: item.point.percent, min: r.lowerBound, max: r.upperBound))) rpm")
                                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         }
                         Spacer()
@@ -572,6 +709,54 @@ struct CurveEditor: View {
                     .monospacedDigit().frame(width: 64, alignment: .trailing)
             }
             Text(help).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+enum OverlayText {
+    /// "shifted 8 °C earlier · at least 25 % · capped at 30 %".
+    static func describe(_ e: ModifierEffect) -> String {
+        var parts: [String] = []
+        if e.curveOffset > 0 { parts.append("shifted \(Int(e.curveOffset)) °C earlier") }
+        if e.addPercent > 0 { parts.append("raised \(Int(e.addPercent)) %") }
+        if e.minPercent > 0 { parts.append("at least \(Int(e.minPercent)) %") }
+        if let cap = e.maxPercent { parts.append("capped at \(Int(cap)) %") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// The "now" line and the fan's actual speed dot on a curve chart. Reads the live status itself,
+/// so a status update redraws this small view and not the chart.
+struct LiveCurveMarker: View {
+    @Environment(AppModel.self) private var model
+    let proxy: ChartProxy
+    let plotFrame: CGRect
+    let useHotspot: Bool
+    let fanIndex: Int
+    let isActive: Bool
+    let range: ClosedRange<Double>
+    let display: (Double) -> Double
+
+    var body: some View {
+        if let st = model.status, plotFrame.width > 0,
+           let t = useHotspot ? st.hotspot : (st.typical ?? st.hotspot) {
+            if let x = proxy.position(forX: display(min(max(t, range.lowerBound), range.upperBound))) {
+                let px = plotFrame.minX + x
+                ZStack(alignment: .topLeading) {
+                    Path { p in
+                        p.move(to: CGPoint(x: px, y: plotFrame.minY))
+                        p.addLine(to: CGPoint(x: px, y: plotFrame.maxY))
+                    }
+                    .stroke(Color.orange.opacity(0.6), lineWidth: 1)
+                    Text("now \(model.temp(t))").font(.caption2).foregroundStyle(.orange)
+                        .position(x: px + 28, y: plotFrame.minY + 6)
+                    if isActive, let f = st.fans.first(where: { $0.index == fanIndex }), f.control == "manual", f.maxRPM > f.minRPM,
+                       let y = proxy.position(forY: max(0, min(100, (f.actualRPM - f.minRPM) / (f.maxRPM - f.minRPM) * 100))) {
+                        Circle().fill(Color.orange).frame(width: 11, height: 11)
+                            .position(x: px, y: plotFrame.minY + y)
+                    }
+                }
+            }
         }
     }
 }

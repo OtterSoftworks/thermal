@@ -168,7 +168,7 @@ private func percent(_ c: FanCommand) -> Double? {
     }
 
     @Test func cooldownEndsAtTimeout() {
-        let m = mod("build", cooldown: Cooldown(untilBelowCelsius: 60, minSeconds: 0, maxSeconds: 30))
+        let m = mod("build", min: 30, cooldown: Cooldown(untilBelowCelsius: 60, minSeconds: 0, maxSeconds: 30))
         var t = ModifierTracker()
         _ = t.update(triggered: ["build"], modifiers: [m], temperature: constant(90), now: 0)
         do { let r = t.update(triggered: [], modifiers: [m], temperature: constant(90), now: 10); #expect(r.count == 1) }
@@ -432,6 +432,223 @@ private func percent(_ c: FanCommand) -> Double? {
         s = base; s.boosting = true
         #expect(s.differsMeaningfully(from: base))
         #expect(base.differsMeaningfully(from: nil))
+    }
+}
+
+@Suite struct WorkloadTests {
+    /// A process tree sample: cargo with `n` rustc children each using `pct` % of a core.
+    private func cargo(rustc n: Int, pct: Double, at t: Double, base: [Int32: UInt64] = [:]) -> [ProcessSample] {
+        var s = [ProcessSample(pid: 100, ppid: 50, start: 1, cpuNanos: UInt64(t * 0.05 * 1e9), name: "cargo"),
+                 ProcessSample(pid: 50, ppid: 1, start: 1, cpuNanos: 0, name: "zsh")]
+        for i in 0..<n {
+            s.append(ProcessSample(pid: Int32(200 + i), ppid: 100, start: 1, cpuNanos: UInt64(t * pct / 100 * 1e9), name: "rustc"))
+        }
+        return s
+    }
+
+    @Test func detectsBuildTreeAfterSustainAndReleasesAfterGap() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        for t in stride(from: 0.0, through: 4, by: 2) { d.update(cargo(rustc: 8, pct: 100, at: t), rules: rules, now: t) }
+        #expect(d.matches["rust"]?.active == true)
+        #expect(d.activeModifiers.contains("build"))
+        #expect(d.matches["rust"]?.processes == "rustc ×8, cargo")
+        #expect(abs((d.matches["rust"]?.cpuPercent ?? 0) - 805) < 1)
+        #expect(d.matches["generic"] == nil) // claimed by the Rust rule, not double-counted
+        // Build ends (processes gone): stays on for releaseSeconds, then off.
+        d.update([], rules: rules, now: 6)
+        #expect(d.activeModifiers.contains("build"))
+        #expect(d.matches["rust"]?.processes == "rustc ×8, cargo (stopped)")
+        d.update([], rules: rules, now: 17)
+        #expect(!d.activeModifiers.contains("build"))
+    }
+
+    @Test func shortBlipDoesNotTrigger() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        d.update(cargo(rustc: 8, pct: 100, at: 0), rules: rules, now: 0)
+        d.update(cargo(rustc: 8, pct: 100, at: 2), rules: rules, now: 2) // over threshold for 0 s so far
+        d.update([], rules: rules, now: 4)
+        #expect(!d.activeModifiers.contains("build"))
+    }
+
+    @Test func genericCatchesUnknownHeavyProcess() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        func zig(_ t: Double) -> [ProcessSample] { [ProcessSample(pid: 300, ppid: 1, start: 1, cpuNanos: UInt64(t * 6 * 1e9), name: "zig")] }
+        for t in stride(from: 0.0, through: 24, by: 2) { d.update(zig(t), rules: rules, now: t) }
+        #expect(d.matches["generic"]?.active == true)
+        #expect(d.matches["generic"]?.processes == "zig")
+        #expect(d.activeModifiers == ["heavy"])
+    }
+
+    @Test func genericSumsAProcessTree() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        // `make -j8` with an unlisted compiler: eight single-core children under one shell.
+        func tree(_ t: Double) -> [ProcessSample] {
+            [ProcessSample(pid: 10, ppid: 1, start: 1, cpuNanos: 0, name: "Terminal"),
+             ProcessSample(pid: 11, ppid: 10, start: 1, cpuNanos: 0, name: "zsh")]
+            + (0..<8).map { ProcessSample(pid: Int32(400 + $0), ppid: 11, start: 1, cpuNanos: UInt64(t * 1e9), name: "zigc") }
+        }
+        for t in stride(from: 0.0, through: 24, by: 2) { d.update(tree(t), rules: rules, now: t) }
+        #expect(d.matches["generic"]?.active == true)
+        #expect(d.matches["generic"]?.processes == "zigc ×8")
+        // Separate one-core processes in different apps do not add up.
+        var e = WorkloadDetector()
+        func apart(_ t: Double) -> [ProcessSample] {
+            (0..<8).map { ProcessSample(pid: Int32(500 + $0), ppid: 1, start: 1, cpuNanos: UInt64(t * 1e9), name: "app\($0)") }
+        }
+        for t in stride(from: 0.0, through: 24, by: 2) { e.update(apart(t), rules: rules, now: t) }
+        #expect(e.matches["generic"]?.active != true)
+    }
+
+    @Test func longProcessNamesMatchDespiteKernelTruncation() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        // The kernel reports at most 32 characters.
+        func vm(_ t: Double) -> [ProcessSample] {
+            [ProcessSample(pid: 60, ppid: 1, start: 1, cpuNanos: UInt64(t * 3 * 1e9), name: "com.apple.Virtualization.Virtual")]
+        }
+        for t in stride(from: 0.0, through: 14, by: 2) { d.update(vm(t), rules: rules, now: t) }
+        #expect(d.matches["vm"]?.active == true)
+    }
+
+    @Test func scanGateLearnsBackgroundLoad() {
+        var g = ScanGate()
+        var now = 0.0
+        var open = false
+        // Busy-ish idle Mac: 170 % background. After learning, it stays closed.
+        for _ in 0..<60 { open = g.shouldScan(machineCPU: 170, lowestThreshold: 100, tracking: false, now: now); now += 2 }
+        #expect(!open)
+        // A build adds 800 %: opens at once.
+        let opens = g.shouldScan(machineCPU: 970, lowestThreshold: 100, tracking: false, now: now)
+        #expect(opens)
+        // While tracking it stays open and does not learn the build as background.
+        let before = g.baseline!
+        for _ in 0..<300 { _ = g.shouldScan(machineCPU: 970, lowestThreshold: 100, tracking: true, now: now); now += 2 }
+        #expect(g.baseline == before)
+        // Unknown load (first call): scan.
+        var fresh = ScanGate()
+        let unknown = fresh.shouldScan(machineCPU: nil, lowestThreshold: 100, tracking: false, now: 0)
+        #expect(unknown)
+    }
+
+    @Test func reusedPidIsNotACpuSpike() {
+        var d = WorkloadDetector()
+        let rules = BuiltIn.workloads
+        d.update([ProcessSample(pid: 7, ppid: 1, start: 1, cpuNanos: 500_000_000_000, name: "old")], rules: rules, now: 0)
+        // Same pid, new process that started since: its own CPU only (0.1 s over 2 s = 5 %).
+        d.update([ProcessSample(pid: 7, ppid: 1, start: 2, cpuNanos: 100_000_000, name: "new")], rules: rules, now: 2)
+        #expect((d.matches["generic"]?.cpuPercent ?? 0) < 10)
+    }
+
+    @Test func migrationAddsHeavyModifier() {
+        var cfg = ThermalConfig.default
+        cfg.modifiers.removeAll { $0.id == "heavy" }
+        cfg.version = 2
+        let changed = cfg.migrate()
+        #expect(changed && cfg.modifier("heavy") != nil && cfg.version == 3)
+        #expect(cfg.effectiveWorkloads.count == BuiltIn.workloads.count)
+    }
+}
+
+@Suite struct CapReleaseTests {
+    @Test func capOnlyModifierEndsImmediately() {
+        var t = ModifierTracker()
+        var quiet = BuiltIn.call
+        quiet.cooldown = Cooldown(minSeconds: 30, maxSeconds: 120) // even with a cooldown configured
+        _ = t.update(triggered: ["call"], modifiers: [quiet], temperature: { _ in 50 }, now: 0)
+        let after = t.update(triggered: [], modifiers: [quiet], temperature: { _ in 50 }, now: 1)
+        #expect(after.isEmpty)
+    }
+
+    @Test func coolingDownModifierKeepsBoostButDropsCap() {
+        var mixed = BuiltIn.build
+        mixed.maxPercent = 40
+        var t = ModifierTracker()
+        let on = t.update(triggered: ["build"], modifiers: [mixed], temperature: { _ in 80 }, now: 0)
+        #expect(ModifierEffect.combine(on).maxPercent == 40)
+        let cooling = t.update(triggered: [], modifiers: [mixed], temperature: { _ in 80 }, now: 1)
+        let e = ModifierEffect.combine(cooling)
+        #expect(e.maxPercent == nil)
+        #expect(e.minPercent == mixed.minPercent)
+    }
+}
+
+@Suite struct EffectiveCurveTests {
+    @Test func buildModifierShiftsAndFloorsTheCurve() {
+        let c = BuiltIn.balancedCurve // 60/0, 70/25, 85/65, 95/100, below macOS
+        let none = ModifierEffect()
+        #expect(none.effectivePercent(c, at: 50) == nil)   // macOS below the start
+        #expect(none.effectivePercent(c, at: 70) == 25)
+        let build = ModifierEffect.combine([BuiltIn.build]) // +8 °C earlier, at least 25 %
+        #expect(build.effectivePercent(c, at: 50) == 25)    // taken over at the floor
+        #expect(build.effectivePercent(c, at: 70)! > 25)    // behaves like 78 °C
+        #expect(abs(build.effectivePercent(c, at: 70)! - c.percent(at: 78)) < 0.001)
+        let call = ModifierEffect.combine([BuiltIn.call])   // cap 30 %
+        #expect(call.effectivePercent(c, at: 95) == 30)
+    }
+}
+
+@Suite struct AutomationTests {
+    @Test func conditionHoldsIsUnknownWithoutTheAppsReport() {
+        var c = AutomationContext()
+        c.onBattery = true
+        #expect(AutomationRule.holds(.onBattery, in: c, userContextFresh: false) == true)
+        #expect(AutomationRule.holds(.onPower, in: c, userContextFresh: false) == false)
+        #expect(AutomationRule.holds(.inCall, in: c, userContextFresh: false) == nil)
+        c.user.inCall = true
+        #expect(AutomationRule.holds(.inCall, in: c, userContextFresh: true) == true)
+    }
+
+    private func ctx(_ f: (inout AutomationContext) -> Void) -> AutomationContext {
+        var c = AutomationContext()
+        c.user.reportedAt = Date()
+        f(&c)
+        return c
+    }
+
+    @Test func highestPriorityProfileRuleWinsAndModifiersStack() {
+        var rules = BuiltIn.rules.map { r -> AutomationRule in var r = r; r.enabled = true; return r }
+        rules.append(AutomationRule(id: "x", name: "x", priority: 10, conditions: [.onBattery], action: .profile("balanced")))
+        var e = RuleEngine()
+        let r = e.evaluate(rules, context: ctx { $0.onBattery = true; $0.user.inCall = true }, now: Date())
+        #expect(r.profile == "silent")          // battery (50) beats x (10)
+        #expect(r.modifiers == ["call"])        // call rule switches the modifier
+        #expect(r.matching.contains("battery") && r.matching.contains("call"))
+    }
+
+    @Test func manualPickWinsUntilSituationChanges() {
+        var rules = BuiltIn.rules
+        rules[rules.firstIndex { $0.id == "battery" }!].enabled = true
+        var e = RuleEngine()
+        let battery = ctx { $0.onBattery = true }
+        #expect(e.evaluate(rules, context: battery, now: Date()).profile == "silent")
+        e.userPickedProfile(whileRuleActive: true)
+        #expect(e.evaluate(rules, context: battery, now: Date()).profile == nil) // manual wins
+        _ = e.evaluate(rules, context: ctx { $0.onBattery = false }, now: Date()) // plugged in
+        #expect(e.evaluate(rules, context: battery, now: Date()).profile == "silent") // rules again
+    }
+
+    @Test func staleUserContextIsIgnored() {
+        var e = RuleEngine()
+        var c = AutomationContext()
+        c.user.inCall = true
+        c.user.reportedAt = Date(timeIntervalSinceNow: -3600) // app quit an hour ago
+        #expect(e.evaluate(BuiltIn.rules, context: c, now: Date()).modifiers.isEmpty)
+    }
+
+    @Test func timeWindowWrapsMidnight() {
+        let night = Condition.timeWindow(fromMinute: 22 * 60, toMinute: 8 * 60)
+        #expect(night.isTrue(in: ctx { $0.minuteOfDay = 23 * 60 }))
+        #expect(night.isTrue(in: ctx { $0.minuteOfDay = 7 * 60 }))
+        #expect(!night.isTrue(in: ctx { $0.minuteOfDay = 12 * 60 }))
+    }
+
+    @Test func rulesRoundTripThroughJSON() throws {
+        let data = try ThermalJSON.encoder().encode(BuiltIn.rules)
+        #expect(try ThermalJSON.decoder().decode([AutomationRule].self, from: data) == BuiltIn.rules)
     }
 }
 

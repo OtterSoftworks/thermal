@@ -196,8 +196,14 @@ public struct ThermalConfig: Codable, Hashable, Sendable {
     public var safety: Safety
     /// Optional in the file; `effectiveTiming` fills in defaults.
     public var timing: Timing?
+    /// Workload detection rules; nil means the built-in library (`BuiltIn.workloads`).
+    public var workloads: [WorkloadRule]?
+    /// Automation rules; nil means the built-in set (`BuiltIn.rules`).
+    public var rules: [AutomationRule]?
+    public var effectiveRules: [AutomationRule] { rules ?? BuiltIn.rules }
 
     public var effectiveTiming: Timing { timing ?? Timing() }
+    public var effectiveWorkloads: [WorkloadRule] { workloads ?? BuiltIn.workloads }
 
     public init(version: Int = ThermalConfig.currentVersion, profiles: [Profile], activeProfile: String, modifiers: [Modifier],
                 safety: Safety, timing: Timing? = nil) {
@@ -209,7 +215,7 @@ public struct ThermalConfig: Codable, Hashable, Sendable {
         self.timing = timing
     }
 
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     /// Upgrades a stored config. v1 → v2: curves and cooldowns that used the old default source
     /// (hottest single sensor) move to `.typical`. Safety keeps the hottest sensor.
@@ -228,6 +234,10 @@ public struct ThermalConfig: Codable, Hashable, Sendable {
             for m in modifiers.indices where modifiers[m].cooldown.source == .hotspot {
                 modifiers[m].cooldown.source = .typical
             }
+        }
+        if version < 3, modifier(BuiltIn.heavy.id) == nil {
+            // v3: workload detection; its built-in rules switch "build" and "heavy".
+            modifiers.append(BuiltIn.heavy)
         }
         version = Self.currentVersion
         return true
@@ -280,5 +290,5 @@ public enum BuiltIn {
     public static let call = Modifier(id: "call", name: "Call", maxPercent: 30,
                                       cooldown: Cooldown(minSeconds: 0, maxSeconds: 0))
 
-    public static let modifiers = [boost, build, call]
+    public static let modifiers = [boost, build, heavy, call]
 }

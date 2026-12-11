@@ -13,6 +13,10 @@ func usage() -> Never {
       fanctl set FAN|all MODE           Pin fans: auto | 55% | 3000rpm | clear
       fanctl boost [DURATION|off]       Max fans for a while (default 10m), e.g. 90s, 15m, 1h
       fanctl mod ID on [DURATION] | off Switch a modifier (e.g. build), stacked on the profile
+      fanctl workloads                  Automatic workload detection: rules and what is detected now
+      fanctl workload ID on|off         Enable or disable one detection rule
+      fanctl rules                      Automation rules, which conditions hold now, what matches
+      fanctl rule ID on|off             Enable or disable one automation rule
       fanctl config get | set FILE      Read or replace the daemon's JSON config
       fanctl sensors                    Named sensors and group summary (direct, no daemon)
       fanctl fanmap [--seconds N]       Experiment: which sensors each fan cools (~5 min, loud)
@@ -42,7 +46,8 @@ func formatDuration(_ s: Double) -> String {
 func printStatus(_ st: ThermalStatus) {
     print("Profile: \(st.profileName)    \(st.reason)")
     for m in st.modifiers {
-        print("  ⊕ \(m.name) — \(m.phaseText(temperature: { String(format: "%.0f °C", $0) }, duration: formatDuration))")
+        print("  ⊕ \(m.name) — \(m.phaseText(temperature: { String(format: "%.0f °C", $0) }, duration: formatDuration))"
+              + (m.because.map { " — \($0)" } ?? ""))
     }
     print("")
     for f in st.fans {
@@ -137,6 +142,70 @@ do {
         let secs = rest.count > 2 ? parseDuration(rest[2]) : nil
         try DaemonClient.perform(.setModifier(id: rest[0], on: on, seconds: secs))
         print("\(rest[0]) \(on ? "on" : "off (cooldown applies)")")
+
+    case "workloads", "workload":
+        let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: DaemonClient.perform(.getConfig) ?? Data())
+        if rest.count == 2, rest[1] == "on" || rest[1] == "off" {
+            var rules = config.effectiveWorkloads
+            guard let i = rules.firstIndex(where: { $0.id == rest[0] }) else { fail("unknown workload '\(rest[0])'") }
+            rules[i].enabled = rest[1] == "on"
+            var c = config
+            c.workloads = rules
+            try DaemonClient.perform(.putConfig(c))
+            print("\(rules[i].name): detection \(rest[1])")
+        } else {
+            let live = Dictionary((try DaemonClient.status().workloads ?? []).map { ($0.ruleID, $0) }, uniquingKeysWith: { a, _ in a })
+            print("Workload detection (switches modifiers while matching processes use ≥ the CPU shown):")
+            for r in config.effectiveWorkloads {
+                let state = !r.enabled ? "off   " : live[r.id]?.active == true ? "ACTIVE" : "on    "
+                let what = r.isGeneric ? "any process" : r.processes.prefix(5).joined(separator: ", ") + (r.processes.count > 5 ? ", …" : "")
+                print("  \(state) \(r.id.padding(toLength: 9, withPad: " ", startingAt: 0)) → \(r.modifier.padding(toLength: 6, withPad: " ", startingAt: 0)) ≥\(Int(r.minCPUPercent))% for \(Int(r.sustainSeconds))s  \(r.name) [\(what)]")
+                if let m = live[r.id] { print("           now: \(m.summary)") }
+            }
+            print("\nToggle with: fanctl workload ID on|off")
+        }
+
+    case "rules", "rule":
+        let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: DaemonClient.perform(.getConfig) ?? Data())
+        if rest.count == 2, rest[1] == "on" || rest[1] == "off" {
+            var rules = config.effectiveRules
+            guard let i = rules.firstIndex(where: { $0.id == rest[0] }) else { fail("unknown rule '\(rest[0])'") }
+            rules[i].enabled = rest[1] == "on"
+            var c = config
+            c.rules = rules
+            try DaemonClient.perform(.putConfig(c))
+            print("\(rules[i].name): \(rest[1])")
+        } else {
+            let st = try DaemonClient.status(detail: true)
+            let matching = Set(st.matchingRules ?? [])
+            let holds = st.conditionHolds ?? [:]
+            var unknown = false
+            func name(_ a: RuleAction) -> String {
+                switch a {
+                case .profile(let id): return "profile " + (config.profile(id)?.name ?? id)
+                case .modifier(let id): return "modifier " + (config.modifier(id)?.name ?? id)
+                }
+            }
+            print("Automation rules (all conditions must hold; highest priority profile rule wins):")
+            for r in config.effectiveRules.sorted(by: { $0.priority > $1.priority }) {
+                let state = !r.enabled ? "off     " : matching.contains(r.id) ? "MATCHING" : "on      "
+                print("  \(state) \(r.id.padding(toLength: 10, withPad: " ", startingAt: 0)) p\(r.priority)  \(r.name) → \(name(r.action))")
+                for (i, c) in r.conditions.enumerated() {
+                    let mark: String
+                    let h = holds[r.id].flatMap { i < $0.count ? $0[i] : nil }
+                    if h == nil { unknown = true }
+                    switch h {
+                    case true?: mark = "✓"
+                    case false?: mark = "·"
+                    case nil: mark = "?"
+                    }
+                    print("             \(mark) \(c.description)")
+                }
+            }
+            if let p = st.profileRule { print("\nProfile set by rule: \(p)") }
+            if unknown { print("\n? = needs the Thermal menu bar app running (it reports apps, calls and displays)") }
+            print("\nToggle with: fanctl rule ID on|off")
+        }
 
     case "config":
         if rest.first == "get" {

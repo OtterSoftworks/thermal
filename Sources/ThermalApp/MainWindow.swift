@@ -4,15 +4,14 @@ import SwiftUI
 import ThermalCore
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview, sensors, profiles, modifiers, settings
+    case overview, sensors, control, settings
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
     var symbol: String {
         switch self {
         case .overview: "gauge.with.dots.needle.33percent"
         case .sensors: "thermometer.medium"
-        case .profiles: "slider.horizontal.3"
-        case .modifiers: "square.stack.3d.up"
+        case .control: "slider.horizontal.3"
         case .settings: "gearshape"
         }
     }
@@ -28,9 +27,11 @@ struct MainWindow: View {
     var body: some View {
         NavigationSplitView {
             List(Page.allCases, selection: pageState.projectedValue) { p in
-                Label(p.title, systemImage: p.symbol).tag(p)
+                Label(p.title, systemImage: p.symbol)
+                    .badge(model.search.isEmpty ? 0 : matchCount(p))
+                    .tag(p)
             }
-            .navigationSplitViewColumnWidth(170)
+            .navigationSplitViewColumnWidth(190)
         } detail: {
             Group {
                 if model.status == nil && page != .settings {
@@ -40,18 +41,49 @@ struct MainWindow: View {
                     switch page {
                     case .overview: OverviewPage()
                     case .sensors: SensorsPage()
-                    case .profiles: ProfilesPage()
-                    case .modifiers: ModifiersPage()
+                    case .control: ControlPage()
                     case .settings: SettingsPage()
                     }
                 }
             }
             .navigationTitle(page.title)
         }
+        .searchable(text: searchBinding, placement: .sidebar, prompt: "Search everything")
         .frame(minWidth: 760, minHeight: 520)
         .background(WindowVisibilityObserver { model.windowVisible = $0 })
         .onDisappear { model.windowVisible = false }
     }
+
+    private var searchBinding: Binding<String> {
+        Binding(get: { model.search }, set: { model.search = $0 })
+    }
+
+    /// Matches per page for the sidebar badges while searching.
+    private func matchCount(_ p: Page) -> Int {
+        let q = model.search
+        switch p {
+        case .sensors:
+            return (model.detail?.sensors ?? []).filter { searchMatches(q, [$0.name, $0.id, $0.group, SensorCatalog.groupNames[$0.group] ?? ""]) }.count
+        case .control:
+            return (model.config?.profiles ?? []).filter { searchMatches(q, profileSearchFields($0)) }.count
+                + AutomationSearch.count(q, config: model.config)
+        case .overview, .settings:
+            return 0
+        }
+    }
+}
+
+/// Searchable text of a profile: name, and what its fans do.
+func profileSearchFields(_ p: Profile) -> [String] {
+    var f = [p.id, p.name, "profile"]
+    for m in p.fans {
+        switch m {
+        case .system: f.append("macos system automatic")
+        case .fixed(let pct): f.append("fixed \(Int(pct)) %")
+        case .curve(let c): f.append("curve " + c.source.inputs.joined(separator: " ") + " " + c.source.aggregate.rawValue)
+        }
+    }
+    return f
 }
 
 /// Reports whether the hosting window is actually visible (not closed, minimised or fully
@@ -111,9 +143,14 @@ struct OverviewPage: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        ForEach(st.fans, id: \.index) { fan in FanCard(fan: fan) }
+                    HStack(spacing: 0) {
+                        ForEach(Array(st.fans.enumerated()), id: \.element.index) { n, fan in
+                            if n > 0 { FanLockBadge() }
+                            FanCard(fan: fan)
+                        }
                     }
+
+                    ActiveModifiersCard()
 
                     GroupBox("Temperatures") {
                         Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
@@ -285,14 +322,13 @@ struct SensorStats {
 
 struct SensorsPage: View {
     @Environment(AppModel.self) private var model
-    private let searchState = State(wrappedValue: "")
-    private var search: String { searchState.wrappedValue }
+    private var search: String { model.search }
     private let expandedState = State<Set<String>>(wrappedValue: [])
 
     var body: some View {
         let all = model.detail?.sensors ?? []
         let filtered = all.filter {
-            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.localizedCaseInsensitiveContains(search)
+            searchMatches(search, [$0.name, $0.id, $0.group, SensorCatalog.groupNames[$0.group] ?? ""])
         }
         let byGroup = Dictionary(grouping: filtered, by: \.group)
         List {
@@ -320,7 +356,6 @@ struct SensorsPage: View {
                 }
             }
         }
-        .searchable(text: searchState.projectedValue, prompt: "Filter sensors (name or key)")
         .onAppear { model.sensorsVisible = true }
         .onDisappear { model.sensorsVisible = false }
     }
@@ -456,65 +491,6 @@ struct SensorRow: View {
     }
 }
 
-// MARK: - Modifiers
-
-struct ModifiersPage: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        List {
-            Section {
-                Text("Modifiers stack on top of the active profile. Several can be on at once (e.g. Docker + a Rust build); ramp-earlier offsets add up, the highest minimum and the lowest cap win, and safety always overrides. Automatic switching by app detection comes in a later version; scripts can use `fanctl mod <id> on|off`.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            ForEach(model.config?.modifiers ?? []) { m in
-                let entry = model.status?.modifiers.first { $0.id == m.id }
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(m.name).font(.headline)
-                            if let entry {
-                                Text(model.phaseText(entry)).font(.caption)
-                                    .padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.accentColor.opacity(0.2)))
-                            }
-                        }
-                        Text(effects(m)).font(.caption).foregroundStyle(.secondary)
-                        Text(cooldown(m)).font(.caption).foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                    if m.id == BuiltIn.boost.id {
-                        Button(entry == nil ? "Boost 15 min" : "Stop") {
-                            model.boost(seconds: entry == nil ? 900 : nil)
-                        }
-                    } else {
-                        Toggle("", isOn: Binding(get: { model.isModifierOn(m.id) }, set: { model.setModifier(m.id, on: $0) }))
-                            .toggleStyle(.switch).labelsHidden()
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-        }
-    }
-
-    private func effects(_ m: Modifier) -> String {
-        var parts: [String] = []
-        if m.minPercent > 0 { parts.append("at least \(Int(m.minPercent)) %") }
-        if m.addPercent > 0 { parts.append("+\(Int(m.addPercent)) %") }
-        if m.curveOffset > 0 { parts.append("ramps \(Int(m.curveOffset)) °C earlier") }
-        if let cap = m.maxPercent { parts.append("at most \(Int(cap)) %") }
-        return parts.joined(separator: " · ")
-    }
-
-    private func cooldown(_ m: Modifier) -> String {
-        let c = m.cooldown
-        if c.maxSeconds == 0 { return "Ends immediately when switched off" }
-        var s = "After switching off: held \(Int(c.minSeconds)) s minimum"
-        if let target = c.untilBelowCelsius { s += ", then until below \(model.temp(target))" }
-        return s + ", at most \(formatDuration(c.maxSeconds))"
-    }
-}
-
 // MARK: - Settings
 
 struct SettingsPage: View {
@@ -598,5 +574,30 @@ struct TimingEditor: View {
                 errorState.wrappedValue = error.localizedDescription
             }
         }
+    }
+}
+
+/// Sits between the fan cards: shows whether the fans are locked together and toggles it.
+struct FanLockBadge: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let locked = model.fansLocked
+        VStack(spacing: 4) {
+            Rectangle().fill(locked ? Color.secondary.opacity(0.4) : .clear).frame(width: 2, height: 18)
+            Button { model.setFansLocked(!locked) } label: {
+                Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+                    .font(.title3)
+                    .foregroundStyle(locked ? Color.secondary : Color.orange)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.secondary.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+            .help(locked ? "Fans locked together (one setting for both). Click to unlock and set each fan separately."
+                         : "Fans controlled independently. Click to lock them together (both use the left fan's setting).")
+            Text(locked ? "Locked" : "Independent").font(.caption2).foregroundStyle(.secondary)
+            Rectangle().fill(locked ? Color.secondary.opacity(0.4) : .clear).frame(width: 2, height: 18)
+        }
+        .frame(width: 70)
     }
 }

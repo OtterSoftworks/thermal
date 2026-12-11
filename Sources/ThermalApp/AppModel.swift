@@ -38,6 +38,9 @@ struct HistoryPoint: Identifiable {
 @MainActor @Observable
 final class AppModel {
     private(set) var status: ThermalStatus?
+    /// Fan RPM ranges by index. Kept apart from `status` (which changes every poll) so views that
+    /// only need the range, like the curve editor's rpm hints, don't redraw every second.
+    private(set) var fanRanges: [Int: ClosedRange<Double>] = [:]
     private(set) var detail: ThermalStatus?
     private(set) var config: ThermalConfig?
     private(set) var error: String?
@@ -47,6 +50,8 @@ final class AppModel {
     /// changes: re-rendering the status item makes AppKit re-layout it, which was the app's
     /// main idle cost (~1 % CPU when the label read `status` directly).
     private(set) var summary: ThermalSummary?
+    /// The window's universal search (sidebar); pages filter by it.
+    var search = ""
     @ObservationIgnored private var subscribed = false
 
     private(set) var labelSymbol = "fan.slash"
@@ -101,7 +106,14 @@ final class AppModel {
             }
         }
         restartLoop()
+        contextObserver = ContextObserver { [weak self] context in
+            guard let self else { return }
+            Task { try? await self.client.perform(.setUserContext(context)) }
+        }
     }
+
+    /// Reports apps, calls and displays to the daemon for automation rules (event-driven).
+    @ObservationIgnored private var contextObserver: ContextObserver?
 
     private func receive(_ s: ThermalSummary) {
         summary = s
@@ -121,7 +133,7 @@ final class AppModel {
                 guard let self else { return }
                 if self.menuOpen || self.windowVisible {
                     await self.refresh()
-                    try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(250))
+                    try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(300))
                 } else {
                     if !self.subscribed { await self.subscribe() }
                     if self.subscribed { return } // pushes drive the label from here on
@@ -136,6 +148,7 @@ final class AppModel {
             let s = try await client.subscribe()
             subscribed = true
             receive(s)
+            contextObserver?.resend() // the daemon may have restarted and forgotten it
             if config == nil { config = try? await client.config() }
         } catch {
             status = nil
@@ -149,6 +162,9 @@ final class AppModel {
         do {
             let st = try await client.status(detail: false)
             status = st
+            let ranges = Dictionary(st.fans.filter { $0.maxRPM > $0.minRPM }.map { ($0.index, $0.minRPM...$0.maxRPM) },
+                                    uniquingKeysWith: { a, _ in a })
+            if ranges != fanRanges { fanRanges = ranges }
             summary = ThermalSummary(st)
             error = nil
             if config == nil { config = try? await client.config() }
@@ -229,7 +245,43 @@ final class AppModel {
     func setProfile(_ id: String) { send(.setProfile(id: id), reloadConfig: true) }
     func boost(seconds: Double?) { send(.boost(seconds: seconds)) }
     func setModifier(_ id: String, on: Bool) { send(.setModifier(id: id, on: on, seconds: nil)) }
-    func setFan(_ index: Int, mode: FanMode?) { send(.setFanOverride(fan: index, mode: mode)) }
+    /// Pins one fan, or both while they are locked together.
+    func setFan(_ index: Int, mode: FanMode?) {
+        let targets = fansLocked ? (status?.fans.map(\.index) ?? [index]) : [index]
+        Task {
+            do {
+                for i in targets { try await client.perform(.setFanOverride(fan: i, mode: mode)) }
+                await refresh()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Fans are "locked together" when the active profile has one setting for all fans.
+    var fansLocked: Bool { (activeProfile?.fans.count ?? 1) <= 1 }
+
+    /// Unlock: the active profile gets one (identical) setting per fan, editable separately.
+    /// Lock: all fans use the first fan's setting. Manual pins follow the new state.
+    func setFansLocked(_ locked: Bool) {
+        guard let id = activeProfile?.id else { return }
+        let count = max(status?.fans.count ?? 2, 1)
+        Task {
+            do {
+                try await updateConfig { c in
+                    guard let i = c.profiles.firstIndex(where: { $0.id == id }) else { return }
+                    let p = c.profiles[i]
+                    c.profiles[i].fans = locked ? [p.mode(forFan: 0)] : (0..<count).map { p.mode(forFan: $0) }
+                }
+                if locked, let pin = status?.overrides[0] ?? status?.overrides.values.first {
+                    for f in status?.fans ?? [] { try await client.perform(.setFanOverride(fan: f.index, mode: pin)) }
+                    await refresh()
+                }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
     func clearOverrides() { send(.clearOverrides) }
 
     /// Replaces the daemon's config (profiles, modifiers, safety). Throws the daemon's message.
@@ -256,6 +308,15 @@ final class AppModel {
     /// "cooling down until < 60 °C or 1m55s" in the user's units.
     func phaseText(_ m: ActiveModifier) -> String {
         m.phaseText(temperature: { self.temp($0) }, duration: formatDuration)
+    }
+
+    /// Modifiers in effect now, as the daemon applies them: a cooling-down one has its cap lifted.
+    func modifiersInEffect(excluding id: String? = nil) -> [Modifier] {
+        (status?.modifiers ?? []).filter { $0.id != id }.compactMap { a in
+            guard var m = config?.modifier(a.id) else { return nil }
+            if a.phase == "cooling down" { m.maxPercent = nil }
+            return m
+        }
     }
 
     func isModifierOn(_ id: String) -> Bool {

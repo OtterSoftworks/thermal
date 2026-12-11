@@ -76,6 +76,8 @@ public enum ThermalRequest: Codable, Sendable {
     case setModifier(id: String, on: Bool, seconds: Double?)
     case getConfig
     case putConfig(ThermalConfig)
+    /// The menu bar app's view of the user session (apps, call, displays), sent on change.
+    case setUserContext(UserContext)
 }
 
 public struct FanStatus: Codable, Hashable, Sendable {
@@ -114,6 +116,10 @@ public struct ActiveModifier: Codable, Hashable, Sendable {
     public var untilBelowCelsius: Double?
     /// Cooling down: guaranteed to last at least this much longer.
     public var minRemaining: Double?
+    /// Why it is on when switched by workload detection, e.g. "rustc ×10, cargo · 870 % CPU".
+    public var because: String?
+    /// What switches it on: "manual", "detected", "rule:<name>". While cooling down: what last did.
+    public var triggers: [String]?
 
     public init(id: String, name: String, phase: String, remaining: Double?,
                 untilBelowCelsius: Double? = nil, minRemaining: Double? = nil) {
@@ -148,6 +154,16 @@ public struct ThermalStatus: Codable, Sendable {
     public var profileID: String
     public var profileName: String
     public var modifiers: [ActiveModifier]
+    /// Workload rules that currently see matching processes (active or still below threshold).
+    public var workloads: [WorkloadMatch]?
+    /// Automation rules whose conditions hold right now (IDs), and the one choosing the profile.
+    public var matchingRules: [String]?
+    public var profileRule: String?
+    /// Per rule id: whether each condition holds now (nil = unknown). Only these booleans are
+    /// shared, not the context itself (which lists the user's running apps).
+    public var conditionHolds: [String: [Bool?]]?
+    /// The profile picked in the menu/CLI (the default when no rule decides).
+    public var defaultProfileID: String?
     public var overrides: [Int: FanMode]
     public var emergency: Bool
     /// Why the fans are doing what they are doing, e.g. "Balanced + Build (cooling down)".
@@ -182,6 +198,11 @@ public struct ThermalStatus: Codable, Sendable {
         self.profileID = profileID
         self.profileName = profileName
         self.modifiers = modifiers
+        self.workloads = nil
+        self.matchingRules = nil
+        self.profileRule = nil
+        self.conditionHolds = nil
+        self.defaultProfileID = nil
         self.overrides = overrides
         self.emergency = emergency
         self.reason = reason

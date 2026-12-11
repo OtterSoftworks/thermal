@@ -43,3 +43,24 @@ int csmc_hid_temperatures(CSMCHIDTemp *out, int max);
 
 /// Drops the cached HID client (e.g. after wake, if sensors changed).
 void csmc_hid_reset(void);
+
+// MARK: - Processes (workload detection)
+
+/// One process: identity, parent and accumulated CPU time.
+typedef struct {
+    int32_t pid;
+    int32_t ppid;
+    uint64_t start_usec;   ///< start time (opaque, Mach absolute time), to tell reused pids apart
+    uint64_t cpu_ns;       ///< user + system CPU time so far, nanoseconds
+    char name[33];         ///< process name (2 × MAXCOMLEN + 1)
+} CSMCProc;
+
+/// Fills up to `max` entries with every process the caller may inspect (root: all) and returns
+/// the count. One proc_pid_rusage call per process (it does not walk threads, unlike
+/// PROC_PIDTASKINFO); parent and name are cached per pid and start time, so the BSD info call
+/// is made only for processes not seen before. Not thread-safe.
+int csmc_processes(CSMCProc *out, int max);
+
+/// Whole-machine CPU ticks (busy, total) since boot, from one host_statistics call. The busy
+/// share between two calls × core count gives total CPU in "% of one core".
+void csmc_cpu_ticks(uint64_t *busy, uint64_t *total);

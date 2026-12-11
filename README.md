@@ -4,8 +4,11 @@ A free, scriptable fan controller for Apple Silicon Macs (built and tested on an
 Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
-Phases 0–3 done: root daemon (`thermald`), CLI (`fanctl`), menu bar app (`Thermal.app`) with a
-profile and curve editor. Next: Phase 4, automatic workload detection and rules.
+Phases 0–4 done: root daemon (`thermald`), CLI (`fanctl`), menu bar app (`Thermal.app`) with a
+Control page (profiles + curve editor, modifiers with their triggers and effect on the curve,
+automation rules with a condition editor) and universal search. Workload detection switches
+modifiers automatically; rules react to power, thermal pressure, lid, calls, apps, displays and
+time of day (event-driven). Next: Phase 5 (Shortcuts, hotkeys, notifications).
 
 ## Build, test, install
 ```sh
@@ -34,6 +37,8 @@ fanctl profile performance
 fanctl boost 15m            # max fans for 15 minutes (fanctl boost off)
 fanctl set all 40%          # pin fans (fanctl set all clear)
 fanctl mod build on         # stack the "build" modifier; `off` starts its cooldown
+fanctl workloads            # workload detection and what it sees now (fanctl workload vm off)
+fanctl rules                # automation rules, which conditions hold now (fanctl rule night on)
 fanctl config get > my.json; fanctl config set my.json
 fanctl fanmap               # experiment: which sensors each fan cools (~5 min, loud)
 fanctl diag …               # raw SMC diagnostics (stop the daemon first for write tests)
