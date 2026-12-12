@@ -13,6 +13,9 @@ final class Daemon {
     static let activeInterval = 1.0
     /// 2 s so workload detection (which scans on each tick, ~0.5 ms) reacts within ~4 s.
     static let idleInterval = 2.0
+    /// Quiet and at least 15 °C below where any curve starts: nothing can happen within 3 s
+    /// that the next tick would miss (a load rise opens the scan gate and drops back to 2 s).
+    static let quietInterval = 3.0
     // Engage delay, release grace and ramp-down rate live in config.timing (Timing).
     private let driver: FanDriver
     private let sensors: SensorReader
@@ -24,9 +27,20 @@ final class Daemon {
     private var emergency = EmergencyGuard()
     private var tracker = ModifierTracker()
 
-    private var overrides: [Int: FanMode] = [:]
+    private var overrides: [Int: FanMode] = [:] { didSet { saveManualState() } }
     /// Manually switched modifiers: id → expiry (reference-date seconds), or nil for "until off".
-    private var manualModifiers: [String: Double?] = [:]
+    private var manualModifiers: [String: Double?] = [:] { didSet { saveManualState() } }
+    private var restoringManualState = false
+    // 24 h history (see HistoryStore), saved every 10 min, on sleep and on shutdown.
+    private var history = HistoryStore()
+    private var historySavedAt = Date().timeIntervalSinceReferenceDate
+    private var historyProfile: String?
+    private var historyPhases: [String: String] = [:]
+    private var historyEmergency = false
+    // Other fan tools (process check every 5 min) and foreign writes to our fan targets.
+    private var conflictTools: [String] = []
+    private var conflictCheckedAt = -Double.infinity
+    static let historyURL = URL(fileURLWithPath: "/Library/Application Support/Thermal/history.json")
     /// Last known triggers per modifier, so a cooling-down modifier still says what switched it on.
     private var lastTriggers: [String: [String]] = [:]
 
@@ -95,7 +109,33 @@ final class Daemon {
 
     // MARK: Lifecycle
 
+    /// Durations from clients: finite, positive, at most a day.
+    static func checkDuration(_ seconds: Double?) throws {
+        guard let s = seconds else { return }
+        guard s.isFinite, s > 0, s <= 86_400 else { throw DaemonError("duration must be between 1 s and 24 h") }
+    }
+
+    private func saveManualState() {
+        guard !restoringManualState else { return }
+        ManualState(bootTime: ManualState.currentBootTime(), overrides: overrides, modifiers: manualModifiers).save()
+    }
+
     func start() {
+        if let data = try? Data(contentsOf: Self.historyURL),
+           let h = try? ThermalJSON.decoder().decode(HistoryStore.self, from: data) {
+            history = h
+            Log.info("history: \(h.count) samples restored")
+        }
+        if let saved = ManualState.load() {
+            restoringManualState = true
+            overrides = saved.overrides.filter { $0.key >= 0 && $0.key < driver.count }
+            let now = Date().timeIntervalSinceReferenceDate
+            manualModifiers = saved.modifiers.filter { _, until in until.map { $0 > now } ?? true }
+            restoringManualState = false
+            if !overrides.isEmpty || !manualModifiers.isEmpty {
+                Log.info("manual state restored: \(overrides.count) fan pin(s), modifiers \(manualModifiers.keys.sorted())")
+            }
+        }
         // Power source, Low Power Mode and thermal pressure changes re-evaluate rules at once.
         system.onChange = { [weak self] in self?.tick() }
         // Clean slate: a previous instance may have crashed while holding the fans.
@@ -110,11 +150,13 @@ final class Daemon {
 
     func shutdown(reason: String) {
         timer?.cancel()
+        saveHistory()
         driver.releaseAll(reason: reason)
     }
 
     func willSleep() {
         suspended = true
+        saveHistory()
         driver.releaseAll(reason: "system sleep")
         for i in controllers.indices { controllers[i].reset(); fallbackControllers[i].reset() }
     }
@@ -222,15 +264,88 @@ final class Daemon {
         let trend = displayTemps.trend.trend
         last = TickState(snapshot: snapshot, profile: profile, entries: entries, hotspot: hotspot,
                          display: display, trend: trend, rate: displayTemps.trend.rate, emergency: inEmergency, now: now)
+        recordHistory(profile: profile, entries: entries, emergency: inEmergency, now: now,
+                      hottest: snapshot.value(.hotspot))
+        if now - conflictCheckedAt >= 300 {
+            conflictCheckedAt = now
+            let found = FanToolConflicts.find(in: processes.sample().map(\.name))
+            if found != conflictTools {
+                if !found.isEmpty { Log.notice("other fan tools running: \(found.joined(separator: ", "))") }
+                conflictTools = found
+            }
+        }
 
         // Adaptive rate: slow down only when nothing is happening and nothing is close.
         let busy = commands.contains { $0 != .system } || inEmergency || !entries.isEmpty || wantSince != nil
             || rampDown.isEasing
             || driver.isUnlocking || isNearThreshold(hotspot: hotspot, profile: profile)
-        let next = busy ? Daemon.activeInterval : Daemon.idleInterval
+        let next = busy ? Daemon.activeInterval
+            : (!scanning && isFarBelowCurves(hotspot: hotspot, profile: profile)) ? Daemon.quietInterval : Daemon.idleInterval
         if next != interval { reschedule(next) }
 
         publishSummary()
+    }
+
+    private func currentConflicts() -> [String]? {
+        var c = conflictTools
+        if driver.overwrittenRecently { c.append("another program is changing the fan speeds") }
+        return c.isEmpty ? nil : c
+    }
+
+    // MARK: History
+
+    private func recordHistory(profile: Profile, entries: [ModifierTracker.Entry], emergency: Bool, now: Double, hottest: Double?) {
+        history.record(HistorySample(time: now, cpu: displayTemps.values["cpu"], gpu: displayTemps.values["gpu"],
+                                     hotspot: hottest, rpm: (0..<driver.count).map { driver.actualRPM($0) }))
+        func event(_ kind: String, _ text: String) { history.event(HistoryEvent(time: now, kind: kind, text: text)) }
+        if profile.id != historyProfile {
+            if historyProfile != nil {
+                event("profile", profile.name + (ruleResult?.profileRule.map { " (rule: \($0.name))" } ?? ""))
+            }
+            historyProfile = profile.id
+        }
+        var phases: [String: String] = [:]
+        for e in entries {
+            if case .active = e.phase { phases[e.modifier.id] = "active" } else { phases[e.modifier.id] = "cooling" }
+        }
+        for (id, phase) in phases where historyPhases[id] != phase {
+            let name = config.modifier(id)?.name ?? id
+            if phase == "active" {
+                let why = detector.matches.values.filter { $0.active && $0.modifier == id }.map(\.summary)
+                let origin = manualModifiers[id] != nil ? "by hand" : why.isEmpty ? "by a rule" : why.joined(separator: "; ")
+                event("modifier", "\(name) on (\(origin))")
+            } else {
+                event("modifier", "\(name) cooling down")
+            }
+        }
+        for id in historyPhases.keys where phases[id] == nil {
+            event("modifier", "\(config.modifier(id)?.name ?? id) off")
+        }
+        historyPhases = phases
+        if emergency != historyEmergency {
+            event("emergency", emergency ? "Emergency cooling: all fans to max" : "Emergency over")
+            historyEmergency = emergency
+        }
+        if now - historySavedAt >= 600 { saveHistory() }
+    }
+
+    private func saveHistory() {
+        history.flush()
+        historySavedAt = Date().timeIntervalSinceReferenceDate
+        do {
+            try ThermalJSON.encoder().encode(history).write(to: Self.historyURL, options: .atomic)
+        } catch {
+            Log.error("history: saving failed: \(error)")
+        }
+    }
+
+    func historyData(seconds: Double, maxPoints: Int) -> Data? {
+        let since = Date().timeIntervalSinceReferenceDate - min(max(seconds, 60), HistoryStore.span)
+        var h = history
+        h.flush() // include the bucket in progress
+        let samples = h.query(since: since, maxPoints: min(max(maxPoints, 10), 2000))
+        let reply = HistoryReply(samples: samples, events: h.events(since: since), summary: HistorySummary(samples))
+        return try? ThermalJSON.encoder().encode(reply)
     }
 
     // MARK: Push to subscribers
@@ -249,12 +364,23 @@ final class Daemon {
     private func currentSummary() -> ThermalSummary? {
         guard let l = last else { return nil }
         let maxRPM = (0..<driver.count).map { driver.actualRPM($0) }.max() ?? 0
-        return ThermalSummary(hotspot: l.display?.celsius ?? l.hotspot,
-                              hotspotSource: l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group },
-                              trend: l.trend,
-                              maxRPM: maxRPM, emergency: l.emergency,
-                              boosting: l.entries.contains { $0.modifier.id == BuiltIn.boost.id },
-                              profileID: l.profile.id)
+        var s = ThermalSummary(hotspot: l.display?.celsius ?? l.hotspot,
+                               hotspotSource: l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group },
+                               trend: l.trend,
+                               maxRPM: maxRPM, emergency: l.emergency,
+                               boosting: l.entries.contains { $0.modifier.id == BuiltIn.boost.id },
+                               profileID: l.profile.id)
+        s.pressure = system.context.thermalPressure
+        let auto = detector.activeModifiers.union(ruleResult?.modifiers ?? [])
+        s.autoModifiers = l.entries.filter { e in
+            if case .active = e.phase { return auto.contains(e.modifier.id) && manualModifiers[e.modifier.id] == nil }
+            return false
+        }.map(\.modifier.name).sorted()
+        s.profileRule = ruleResult?.profileRule?.name
+        s.conflicts = currentConflicts()
+        s.cpu = displayTemps.values["cpu"]
+        s.gpu = displayTemps.values["gpu"]
+        return s
     }
 
     /// Sends the summary only when it changed meaningfully (and only if anyone listens).
@@ -296,6 +422,11 @@ final class Daemon {
     }
 
     /// True within 8 °C of the lowest curve start in use, or 15 °C of the safety trigger.
+    private func isFarBelowCurves(hotspot: Double?, profile: Profile) -> Bool {
+        guard let t = hotspot else { return false }
+        return !isNearThreshold(hotspot: t + 7, profile: profile) // near = start − 8, so far = start − 15
+    }
+
     private func isNearThreshold(hotspot: Double?, profile: Profile) -> Bool {
         guard let t = hotspot else { return false }
         var start = config.safety.triggerCelsius - 15
@@ -337,10 +468,12 @@ final class Daemon {
             overrides.removeAll()
             Log.info("overrides cleared")
         case .boost(let seconds):
+            try Self.checkDuration(seconds)
             if let seconds { manualModifiers[BuiltIn.boost.id] = .some(now + seconds) }
             else { manualModifiers[BuiltIn.boost.id] = nil }
             Log.info("boost → \(seconds.map { "\(Int($0)) s" } ?? "off")")
         case .setModifier(let id, let on, let seconds):
+            try Self.checkDuration(seconds)
             guard config.modifier(id) != nil else { throw DaemonError("unknown modifier '\(id)'") }
             if on { manualModifiers[id] = .some(seconds.map { now + $0 }) } else { manualModifiers[id] = nil }
             Log.info("modifier \(id) → \(on ? "on" : "off")\(seconds.map { " for \(Int($0)) s" } ?? "")")
@@ -452,6 +585,7 @@ final class Daemon {
         status.profileRule = ruleResult?.profileRule?.name
         let ctx = system.context
         let fresh = RuleEngine.userContextFresh(ctx, now: Date())
+        status.conflicts = currentConflicts()
         status.conditionHolds = Dictionary(config.effectiveRules.map { r in
             (r.id, r.conditions.map { AutomationRule.holds($0, in: ctx, userContextFresh: fresh) })
         }, uniquingKeysWith: { a, _ in a })

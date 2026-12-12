@@ -21,12 +21,12 @@ struct MainWindow: View {
     @Environment(AppModel.self) private var model
     // `@State` is a SwiftUI macro on this SDK and its plugin ships only with Xcode, so state is
     // declared as a plain `State` stored property (SwiftUI discovers it the same way).
-    private let pageState = State(wrappedValue: Page.overview)
-    private var page: Page { pageState.wrappedValue }
+    private var page: Page { model.page }
+    private var pageBinding: Binding<Page?> { Binding(get: { model.page }, set: { if let p = $0 { model.page = p } }) }
 
     var body: some View {
         NavigationSplitView {
-            List(Page.allCases, selection: pageState.projectedValue) { p in
+            List(Page.allCases, selection: pageBinding) { p in
                 Label(p.title, systemImage: p.symbol)
                     .badge(model.search.isEmpty ? 0 : matchCount(p))
                     .tag(p)
@@ -150,6 +150,7 @@ struct OverviewPage: View {
                         }
                     }
 
+                    ConflictBanner()
                     ActiveModifiersCard()
 
                     GroupBox("Temperatures") {
@@ -180,13 +181,18 @@ struct OverviewPage: View {
                         .padding(4)
                     }
 
-                    GroupBox("Last 10 minutes (recorded while this window is open)") {
-                        // Reads model.history itself, so the per-second status updates of this page
-                        // don't re-render the charts; they redraw only when a point is added (3 s).
+                    GroupBox {
+                        // Reads model.history itself, so status updates of this page don't
+                        // re-render the charts; they redraw only when new history arrives.
                         HistoryCharts()
                             .frame(height: 260)
                             .padding(4)
+                        HistoryEventsList()
+                    } label: {
+                        HistoryHeader()
                     }
+                    .onAppear { model.overviewVisible = true }
+                    .onDisappear { model.overviewVisible = false }
                 }
                 .padding(20)
             }
@@ -234,8 +240,10 @@ struct HistoryCharts: View {
     var body: some View {
         if points.count < 2 {
             ContentUnavailableView("Collecting…", systemImage: "chart.xyaxis.line",
-                                   description: Text("History is only recorded while this window is visible."))
+                                   description: Text("The daemon records every 5 s and keeps 24 hours."))
         } else {
+            let events = model.historyEvents
+            let domain = (points.first?.time ?? .now)...(points.last?.time ?? .now)
             VStack {
                 Chart {
                     // One line per category (averages): which part heats up, and when.
@@ -247,7 +255,17 @@ struct HistoryCharts: View {
                             }
                         }
                     }
+                    // Modifier/profile/emergency events as faint markers.
+                    ForEach(Array(events.enumerated()), id: \.offset) { _, e in
+                        let time = Date(timeIntervalSinceReferenceDate: e.time)
+                        if domain.contains(time) {
+                            RuleMark(x: .value("Time", time))
+                                .foregroundStyle(e.kind == "emergency" ? Color.red.opacity(0.6) : Color.secondary.opacity(0.3))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                        }
+                    }
                 }
+                .chartXScale(domain: domain)
                 .chartForegroundStyleScale(["CPU avg": Color.orange, "GPU avg": Color.green])
                 .chartYAxisLabel(fahrenheit ? "°F" : "°C")
                 Chart {
@@ -258,8 +276,69 @@ struct HistoryCharts: View {
                         }
                     }
                 }
+                .chartXScale(domain: domain)
                 .chartYAxisLabel("rpm")
             }
+        }
+    }
+}
+
+/// Range picker plus a one-line summary of the range.
+struct HistoryHeader: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack {
+            Text("History")
+            Picker("", selection: Binding(get: { model.historyRange }, set: { model.historyRange = $0 })) {
+                ForEach(HistoryRange.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            Spacer()
+            if let s = model.historySummary {
+                Text([s.cpuMean.map { "CPU avg \(model.temp($0))" }, s.cpuMax.map { "peak \(model.temp($0))" },
+                      "fans on \(Int((s.fansOnShare * 100).rounded())) %"].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// The events of the range, newest first (collapsed to the last few).
+struct HistoryEventsList: View {
+    @Environment(AppModel.self) private var model
+    private let expanded = State(wrappedValue: false)
+
+    var body: some View {
+        let events = Array(model.historyEvents.reversed())
+        if !events.isEmpty {
+            let shown = expanded.wrappedValue ? events : Array(events.prefix(4))
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, e in
+                    HStack(spacing: 8) {
+                        Text(Date(timeIntervalSinceReferenceDate: e.time), format: .dateTime.hour().minute())
+                            .monospacedDigit().foregroundStyle(.secondary)
+                        Image(systemName: icon(e.kind)).foregroundStyle(e.kind == "emergency" ? .red : .secondary).frame(width: 14)
+                        Text(e.text).lineLimit(1)
+                    }
+                    .font(.caption)
+                }
+                if events.count > 4 {
+                    Button(expanded.wrappedValue ? "Show fewer" : "Show all \(events.count) events") { expanded.wrappedValue.toggle() }
+                        .buttonStyle(.link).font(.caption)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private func icon(_ kind: String) -> String {
+        switch kind {
+        case "profile": "slider.horizontal.3"
+        case "modifier": "square.stack.3d.up"
+        case "emergency": "exclamationmark.triangle.fill"
+        default: "circle"
         }
     }
 }
@@ -503,12 +582,26 @@ struct SettingsPage: View {
                 Picker("Show", selection: $model.labelStyle) {
                     ForEach(LabelStyle.allCases) { Text($0.title).tag($0) }
                 }
+                if model.labelStyle == .temperature || model.labelStyle == .both {
+                    Picker("Temperature", selection: $model.labelTemperature) {
+                        ForEach(LabelTemperature.allCases) { Text($0.title).tag($0) }
+                    }
+                }
                 Toggle("Use Fahrenheit", isOn: $model.useFahrenheit)
             }
             Section("App") {
                 Toggle("Open Thermal at login", isOn: $model.launchAtLogin)
                 Text("Fan control itself runs in the background daemon and keeps working without this app.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Hotkeys") {
+                HotKeySettings()
+            }
+            Section("Notifications") {
+                NotificationSettings()
+            }
+            Section("Shortcuts and scripts") {
+                ShortcutsHelp()
             }
             Section("Handing fans over") {
                 TimingEditor()

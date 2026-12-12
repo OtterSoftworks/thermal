@@ -671,3 +671,58 @@ private func percent(_ c: FanCommand) -> Double? {
         #expect(id == "build" && on && s == 60)
     }
 }
+
+@Suite struct HistoryTests {
+    private func sample(_ t: Double, cpu: Double = 50, hot: Double = 60, rpm: Double = 0) -> HistorySample {
+        HistorySample(time: t, cpu: cpu, gpu: 40, hotspot: hot, rpm: [rpm, rpm])
+    }
+
+    @Test func bucketsAverageTemperaturesAndKeepPeak() {
+        var h = HistoryStore()
+        h.record(sample(0, cpu: 50, hot: 60))
+        h.record(sample(2, cpu: 60, hot: 90)) // same 5 s bucket
+        h.record(sample(5, cpu: 70, hot: 70)) // next bucket
+        h.flush()
+        let q = h.query(since: 0, maxPoints: 100)
+        #expect(q.count == 2)
+        #expect(q[0].cpu == 55)
+        #expect(q[0].hotspot == 90)
+        #expect(q[1].cpu == 70)
+    }
+
+    @Test func downsamplesToMaxPoints() {
+        var h = HistoryStore()
+        for i in 0..<1000 { h.record(sample(Double(i) * 5, hot: i == 500 ? 99 : 60)) }
+        h.flush()
+        let q = h.query(since: 0, maxPoints: 100)
+        #expect(q.count <= 100)
+        #expect(q.contains { $0.hotspot == 99 }) // the single peak survives downsampling
+    }
+
+    @Test func keepsOnlyTheLast24Hours() {
+        var h = HistoryStore()
+        for i in 0..<(HistoryStore.capacity + 50) { h.record(sample(Double(i) * 5)) }
+        h.flush()
+        #expect(h.count <= HistoryStore.capacity + 1)
+        #expect((h.times.last ?? 0) - (h.times.first ?? 0) <= HistoryStore.span)
+    }
+
+    @Test func roundTripsThroughCompactJSON() throws {
+        var h = HistoryStore()
+        for i in 0..<20 { h.record(sample(Double(i) * 5, rpm: Double(i * 100))) }
+        h.event(HistoryEvent(time: 10, kind: "modifier", text: "Build on"))
+        h.flush()
+        let data = try ThermalJSON.encoder().encode(h)
+        let back = try ThermalJSON.decoder().decode(HistoryStore.self, from: data)
+        #expect(back.query(since: 0, maxPoints: 100) == h.query(since: 0, maxPoints: 100))
+        #expect(back.events.count == 1)
+    }
+}
+
+@Suite struct ConflictTests {
+    @Test func findsKnownFanToolsByProcessName() {
+        let found = FanToolConflicts.find(in: ["Macs Fan Control", "com.crystalidea.macsfancontrol.smcwrite", "Safari", "TG Pro"])
+        #expect(found == ["Macs Fan Control", "TG Pro"])
+        #expect(FanToolConflicts.find(in: ["Safari", "cargo"]).isEmpty)
+    }
+}

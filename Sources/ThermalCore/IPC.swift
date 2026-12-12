@@ -17,6 +17,8 @@ public enum ThermalService {
     /// with the current summary. Pushes are sent only when the summary changes meaningfully,
     /// so an idle menu bar app costs nothing between changes.
     func subscribe(reply: @escaping (Data?) -> Void)
+    /// The last `seconds` of history (≤ 24 h), downsampled to ≤ `maxPoints`: a `HistoryReply`.
+    func history(seconds: Double, maxPoints: Int, reply: @escaping (Data?) -> Void)
 }
 
 /// Exported by clients that subscribe.
@@ -25,6 +27,26 @@ public enum ThermalService {
 }
 
 /// The few values a menu bar label needs.
+/// Fan tools that write to the SMC and would fight over the fans. Matched against process names
+/// (lowercased, first 32 characters), including their privileged helpers.
+public enum FanToolConflicts {
+    public static let known: [(pattern: String, name: String)] = [
+        ("macs fan control", "Macs Fan Control"), ("macsfancontrol", "Macs Fan Control"),
+        ("tg pro", "TG Pro"), ("tgpro", "TG Pro"), ("tunabelly", "TG Pro"),
+        ("smcfancontrol", "smcFanControl"), ("smc fan control", "smcFanControl"),
+        ("istat menus", "iStat Menus (if its fan control is on)"), ("istatmenus", "iStat Menus (if its fan control is on)"),
+    ]
+
+    public static func find(in processNames: [String]) -> [String] {
+        var found: [String] = []
+        for name in processNames {
+            let n = name.lowercased()
+            for k in known where n.contains(k.pattern) && !found.contains(k.name) { found.append(k.name) }
+        }
+        return found.sorted()
+    }
+}
+
 public struct ThermalSummary: Codable, Equatable, Sendable {
     /// Smoothed hotspot (see `ThermalStatus.hotspotSmoothed`).
     public var hotspot: Double?
@@ -34,6 +56,17 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
     public var emergency: Bool
     public var boosting: Bool
     public var profileID: String
+    /// macOS thermal pressure (0 nominal … 3 critical).
+    public var pressure: Int?
+    /// Names of modifiers switched on automatically (detection or a rule), active phase only.
+    public var autoModifiers: [String]?
+    /// Name of the rule that set the profile, if any.
+    public var profileRule: String?
+    /// Other fan tools found running, or "another program" when our targets get overwritten.
+    public var conflicts: [String]?
+    /// Smoothed CPU / GPU averages (for a menu bar label showing one of them).
+    public var cpu: Double?
+    public var gpu: Double?
 
     public init(hotspot: Double?, hotspotSource: String? = nil, trend: Trend? = nil, maxRPM: Double, emergency: Bool, boosting: Bool, profileID: String) {
         self.hotspot = hotspot
@@ -49,19 +82,29 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
         self.init(hotspot: status.hotspotSmoothed ?? status.hotspot, hotspotSource: status.hotspotSource, trend: status.hotspotTrend, maxRPM: status.fans.map(\.actualRPM).max() ?? 0,
                   emergency: status.emergency, boosting: status.modifiers.contains { $0.id == "boost" },
                   profileID: status.profileID)
+        cpu = status.displayGroups?["cpu"] ?? status.groups["cpu"]?.mean
+        gpu = status.displayGroups?["gpu"] ?? status.groups["gpu"]?.mean
+        conflicts = status.conflicts
+        profileRule = status.profileRule
+        // pressure and autoModifiers are push-only; callers carry them over.
     }
 
     /// Whether a subscriber should be told: ≥ 1 °C, ≥ 100 rpm, fans starting/stopping, or any flag.
     public func differsMeaningfully(from old: ThermalSummary?) -> Bool {
         guard let old else { return true }
         if emergency != old.emergency || boosting != old.boosting || profileID != old.profileID
-            || hotspotSource != old.hotspotSource || trend != old.trend { return true }
+            || hotspotSource != old.hotspotSource || trend != old.trend || pressure != old.pressure
+            || autoModifiers != old.autoModifiers || profileRule != old.profileRule
+            || conflicts != old.conflicts { return true }
         if (maxRPM < 1) != (old.maxRPM < 1) || abs(maxRPM - old.maxRPM) >= 100 { return true }
-        switch (hotspot, old.hotspot) {
-        case (nil, nil): return false
-        case let (a?, b?): return abs(a - b) >= 1
-        default: return true
+        func moved(_ a: Double?, _ b: Double?) -> Bool {
+            switch (a, b) {
+            case (nil, nil): return false
+            case let (x?, y?): return abs(x - y) >= 1
+            default: return true
+            }
         }
+        return moved(hotspot, old.hotspot) || moved(cpu, old.cpu) || moved(gpu, old.gpu)
     }
 }
 
@@ -162,6 +205,8 @@ public struct ThermalStatus: Codable, Sendable {
     /// Per rule id: whether each condition holds now (nil = unknown). Only these booleans are
     /// shared, not the context itself (which lists the user's running apps).
     public var conditionHolds: [String: [Bool?]]?
+    /// Other fan tools found running (see ThermalSummary.conflicts).
+    public var conflicts: [String]?
     /// The profile picked in the menu/CLI (the default when no rule decides).
     public var defaultProfileID: String?
     public var overrides: [Int: FanMode]
@@ -202,6 +247,7 @@ public struct ThermalStatus: Codable, Sendable {
         self.matchingRules = nil
         self.profileRule = nil
         self.conditionHolds = nil
+        self.conflicts = nil
         self.defaultProfileID = nil
         self.overrides = overrides
         self.emergency = emergency

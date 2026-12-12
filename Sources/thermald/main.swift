@@ -39,6 +39,10 @@ final class ConnectionHandler: NSObject, ThermalDaemonXPC {
         DispatchQueue.main.async { reply(daemon.statusData(detail: detail)) }
     }
 
+    func history(seconds: Double, maxPoints: Int, reply: @escaping (Data?) -> Void) {
+        DispatchQueue.main.async { reply(daemon.historyData(seconds: seconds, maxPoints: maxPoints)) }
+    }
+
     func perform(_ request: Data, reply: @escaping (Data?, String?) -> Void) {
         let decoded: ThermalRequest
         do {

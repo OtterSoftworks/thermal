@@ -110,6 +110,49 @@ enum ConfigStore {
     }
 }
 
+// MARK: - Manual state
+
+/// Fan pins and hand-switched modifiers, kept across daemon restarts (reinstall, crash) but not
+/// across a reboot, so a forgotten pin does not follow into a new session.
+struct ManualState: Codable {
+    var bootTime: Double
+    var overrides: [Int: FanMode]
+    /// Modifier id → absolute end time (reference-date seconds), nil = until switched off.
+    var modifiers: [String: Double?]
+
+    static let url = URL(fileURLWithPath: "/Library/Application Support/Thermal/state.json")
+
+    static func currentBootTime() -> Double {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        sysctlbyname("kern.boottime", &tv, &size, nil, 0)
+        return Double(tv.tv_sec)
+    }
+
+    static func load() -> ManualState? {
+        guard let data = try? Data(contentsOf: url),
+              let s = try? ThermalJSON.decoder().decode(ManualState.self, from: data) else { return nil }
+        guard s.bootTime == currentBootTime() else {
+            Log.info("manual state: from an earlier boot, starting clean")
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return s
+    }
+
+    func save() {
+        if overrides.isEmpty && modifiers.isEmpty {
+            try? FileManager.default.removeItem(at: Self.url)
+            return
+        }
+        do {
+            try ThermalJSON.encoder().encode(self).write(to: Self.url, options: .atomic)
+        } catch {
+            Log.error("manual state: saving failed: \(error)")
+        }
+    }
+}
+
 // MARK: - Authorization
 
 /// Read access is open to everyone; changes need root or an admin user.

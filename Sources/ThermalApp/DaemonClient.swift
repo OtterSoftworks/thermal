@@ -76,6 +76,14 @@ final class DaemonClient: @unchecked Sendable {
         return try ThermalJSON.decoder().decode(ThermalStatus.self, from: data)
     }
 
+    func history(seconds: Double, maxPoints: Int) async throws -> HistoryReply {
+        let data: Data? = try await call { proxy, finish in
+            proxy.history(seconds: seconds, maxPoints: maxPoints) { finish(.success($0)) }
+        }
+        guard let data else { throw DaemonError(message: "No history yet") }
+        return try ThermalJSON.decoder().decode(HistoryReply.self, from: data)
+    }
+
     @discardableResult
     func perform(_ request: ThermalRequest) async throws -> Data? {
         let payload = try ThermalJSON.encoder().encode(request)

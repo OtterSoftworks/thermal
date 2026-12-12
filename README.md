@@ -8,7 +8,13 @@ Phases 0–4 done: root daemon (`thermald`), CLI (`fanctl`), menu bar app (`Ther
 Control page (profiles + curve editor, modifiers with their triggers and effect on the curve,
 automation rules with a condition editor) and universal search. Workload detection switches
 modifiers automatically; rules react to power, thermal pressure, lid, calls, apps, displays and
-time of day (event-driven). Next: Phase 5 (Shortcuts, hotkeys, notifications).
+time of day (event-driven). Phase 6: 24 h history kept by the daemon (Overview ranges 10 min–24 h with events; `fanctl
+history`), warnings when another fan tool runs or overwrites fan speeds, app icon and About,
+any sensor or sensor group as a curve input, menu bar temperature choice (hottest/CPU/GPU).
+Next: learn mode and pre-cooling from history.
+
+Phase 5: thermal:// URLs for Shortcuts and launchers, global hotkeys (Boost ⌃⌥⌘B, next profile
+⌃⌥⌘P by default), optional notifications, and more fanctl (profile new/delete, curve, --json).
 
 ## Build, test, install
 ```sh
@@ -39,6 +45,11 @@ fanctl set all 40%          # pin fans (fanctl set all clear)
 fanctl mod build on         # stack the "build" modifier; `off` starts its cooldown
 fanctl workloads            # workload detection and what it sees now (fanctl workload vm off)
 fanctl rules                # automation rules, which conditions hold now (fanctl rule night on)
+fanctl profile new "Quiet desk" --from silent   # then: fanctl curve quiet-desk set 55:0,70:20,85:60,95:100
+fanctl curve balanced       # show a curve (as text you can paste back with `set`)
+fanctl profiles --json      # --json on profiles, workloads, rules, curve, status
+open "thermal://boost?minutes=15"   # also profile/<id>, profile/next, modifier/<id>/on, pins/clear, open/<page>
+fanctl history 6h           # temperatures, fan use and events (24 h kept; --json)
 fanctl config get > my.json; fanctl config set my.json
 fanctl fanmap               # experiment: which sensors each fan cools (~5 min, loud)
 fanctl diag …               # raw SMC diagnostics (stop the daemon first for write tests)

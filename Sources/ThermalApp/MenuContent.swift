@@ -10,6 +10,7 @@ struct MenuContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ConflictBanner().padding(.horizontal, 12).padding(.top, 10)
             if let st = model.status {
                 header(st)
                 Divider().padding(.vertical, 6)
@@ -25,6 +26,13 @@ struct MenuContent: View {
             }
             Divider().padding(.vertical, 6)
             MenuRow("Open Thermal…", systemImage: "macwindow", action: openMain)
+            MenuRow("About Thermal", systemImage: "info.circle") {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.orderFrontStandardAboutPanel(options: [
+                    .credits: NSAttributedString(string: "Smarter, quiet-first fan control: curves on CPU/GPU averages, workload detection, automation rules and a 24-hour history.\nDaemon: /Library/Logs/Thermal/thermald.log · CLI: fanctl",
+                                                 attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]),
+                ])
+            }
             MenuRow("Quit Thermal", systemImage: "power") { NSApp.terminate(nil) }
             Text("Quitting the app leaves fan control running.")
                 .font(.caption2)
@@ -282,5 +290,26 @@ struct FanLockRow: View {
                              : "Both fans use the left fan's setting again")
         }
         .padding(.horizontal, 8).padding(.vertical, 2)
+    }
+}
+
+/// Warns when another fan tool runs or something overwrites our fan targets.
+struct ConflictBanner: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let c = model.summary?.conflicts, !c.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Another fan tool is active").font(.callout.weight(.semibold))
+                    Text(c.joined(separator: ", ") + ". Two tools writing fan speeds fight each other; quit the other one (or turn its fan control off).")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+        }
     }
 }

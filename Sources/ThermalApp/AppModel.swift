@@ -18,6 +18,35 @@ enum LabelStyle: String, CaseIterable, Identifiable {
     }
 }
 
+/// Time ranges for the history charts (the daemon keeps 24 h).
+enum HistoryRange: Double, CaseIterable, Identifiable {
+    case tenMinutes = 600, hour = 3600, sixHours = 21600, day = 86400
+    var id: Double { rawValue }
+    var title: String {
+        switch self {
+        case .tenMinutes: "10 min"
+        case .hour: "1 h"
+        case .sixHours: "6 h"
+        case .day: "24 h"
+        }
+    }
+    /// How often to refetch while visible: about once per new point.
+    var refresh: Double { max(5, rawValue / 240) }
+}
+
+/// Which temperature the menu bar label shows.
+enum LabelTemperature: String, CaseIterable, Identifiable {
+    case hottest, cpu, gpu
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .hottest: "Hottest (CPU or GPU)"
+        case .cpu: "CPU average"
+        case .gpu: "GPU average"
+        }
+    }
+}
+
 struct HistoryPoint: Identifiable {
     let id = UUID()
     let time: Date
@@ -34,7 +63,7 @@ struct HistoryPoint: Identifiable {
 /// app does no polling at all: the daemon pushes a small summary only when something visible
 /// changes (±1 °C, ±100 rpm, fans on/off, emergency, boost, profile). Open menu or visible
 /// window → full status every 1 s. Full sensor detail only while the Sensors page is on
-/// screen. History is collected only while the window is visible.
+/// screen. History comes from the daemon (24 h), fetched while the Overview is on screen.
 @MainActor @Observable
 final class AppModel {
     private(set) var status: ThermalStatus?
@@ -45,6 +74,10 @@ final class AppModel {
     private(set) var config: ThermalConfig?
     private(set) var error: String?
     private(set) var history: [HistoryPoint] = []
+    private(set) var historyEvents: [HistoryEvent] = []
+    private(set) var historySummary: HistorySummary?
+    var historyRange: HistoryRange = .tenMinutes { didSet { if historyRange != oldValue { lastHistory = .distantPast; restartLoop() } } }
+    var overviewVisible = false { didSet { if overviewVisible != oldValue { lastHistory = .distantPast; restartLoop() } } }
 
     /// What the menu bar label shows. Kept separate from `status` and only assigned when it
     /// changes: re-rendering the status item makes AppKit re-layout it, which was the app's
@@ -52,6 +85,9 @@ final class AppModel {
     private(set) var summary: ThermalSummary?
     /// The window's universal search (sidebar); pages filter by it.
     var search = ""
+    /// The window's selected page (also set by thermal://open/<page>).
+    var page: Page = .overview
+    @ObservationIgnored let notifier = Notifier()
     @ObservationIgnored private var subscribed = false
 
     private(set) var labelSymbol = "fan.slash"
@@ -66,7 +102,7 @@ final class AppModel {
     var windowVisible = false {
         didSet {
             guard windowVisible != oldValue else { return }
-            if !windowVisible { history.removeAll(keepingCapacity: false) }
+            if !windowVisible { history.removeAll(keepingCapacity: false); historyEvents.removeAll() }
             restartLoop()
         }
     }
@@ -74,15 +110,17 @@ final class AppModel {
 
     @ObservationIgnored @AppStorage("labelStyle") var labelStyleRaw = LabelStyle.temperature.rawValue
     @ObservationIgnored @AppStorage("fahrenheit") var fahrenheit = false
+    @ObservationIgnored @AppStorage("labelTemperature") var labelTemperatureRaw = LabelTemperature.hottest.rawValue
+
+    var labelTemperature: LabelTemperature {
+        get { access(keyPath: \.labelTemperatureRaw); return LabelTemperature(rawValue: labelTemperatureRaw) ?? .hottest }
+        set { withMutation(keyPath: \.labelTemperatureRaw) { labelTemperatureRaw = newValue.rawValue }; updateLabel(force: true) }
+    }
 
     @ObservationIgnored private let client = DaemonClient()
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastDetail = Date.distantPast
-    /// 10 min at one point per 3 s: the charts redraw on each new point, and 1 Hz cost ~0.5 %
-    /// CPU while the window was open without making the 10-minute view any more readable.
-    private static let historyLimit = 200
-    private static let historyInterval = 3.0
-    @ObservationIgnored private var lastRecorded = Date.distantPast
+    @ObservationIgnored private var lastHistory = Date.distantPast
 
     var labelStyle: LabelStyle {
         get { access(keyPath: \.labelStyleRaw); return LabelStyle(rawValue: labelStyleRaw) ?? .temperature }
@@ -117,6 +155,7 @@ final class AppModel {
 
     private func receive(_ s: ThermalSummary) {
         summary = s
+        notifier.handle(s)
         error = nil
         updateLabel()
     }
@@ -158,6 +197,15 @@ final class AppModel {
         }
     }
 
+    /// Full sensor list once (for pickers), without turning on the Sensors page polling.
+    func loadDetailOnce() async {
+        guard detail == nil || Date().timeIntervalSince(lastDetail) > 10 else { return }
+        if let d = try? await client.status(detail: true) {
+            detail = d
+            lastDetail = Date()
+        }
+    }
+
     func refresh() async {
         do {
             let st = try await client.status(detail: false)
@@ -165,12 +213,22 @@ final class AppModel {
             let ranges = Dictionary(st.fans.filter { $0.maxRPM > $0.minRPM }.map { ($0.index, $0.minRPM...$0.maxRPM) },
                                     uniquingKeysWith: { a, _ in a })
             if ranges != fanRanges { fanRanges = ranges }
-            summary = ThermalSummary(st)
+            var s = ThermalSummary(st)
+            s.pressure = summary?.pressure
+            s.autoModifiers = summary?.autoModifiers
+            summary = s
             error = nil
             if config == nil { config = try? await client.config() }
-            if windowVisible, Date().timeIntervalSince(lastRecorded) >= Self.historyInterval - 0.2 {
-                lastRecorded = Date()
-                record(st)
+            if windowVisible, overviewVisible, Date().timeIntervalSince(lastHistory) >= historyRange.refresh - 0.3 {
+                lastHistory = Date()
+                if let h = try? await client.history(seconds: historyRange.rawValue, maxPoints: 240) {
+                    history = h.samples.map { s in
+                        HistoryPoint(time: Date(timeIntervalSinceReferenceDate: s.time), hotspot: s.hotspot ?? 0,
+                                     cpu: s.cpu, gpu: s.gpu, rpm: s.rpm)
+                    }
+                    if h.events != historyEvents { historyEvents = h.events }
+                    historySummary = h.summary
+                }
             }
             if sensorsVisible, Date().timeIntervalSince(lastDetail) >= 2 {
                 detail = try await client.status(detail: true)
@@ -196,7 +254,11 @@ final class AppModel {
         else if sm!.boosting { symbol = "fan.fill" }
         else { symbol = "fan" }
 
-        let hot = sm?.hotspot
+        let hot: Double? = switch labelTemperature {
+        case .hottest: sm?.hotspot
+        case .cpu: sm?.cpu ?? sm?.hotspot
+        case .gpu: sm?.gpu ?? sm?.hotspot
+        }
         let rpm = sm?.maxRPM
         let stale = Date().timeIntervalSince(shownAt) >= 15
         let tempMoved = abs((hot ?? -100) - (shownTemp ?? -100)) >= 2
@@ -219,15 +281,6 @@ final class AppModel {
         if text != labelText { labelText = text }
     }
 
-    private func record(_ st: ThermalStatus) {
-        guard let hot = st.hotspotSmoothed ?? st.hotspot else { return }
-        let shown = st.displayGroups ?? [:] // smoothed and held: gated parts don't drop to nothing
-        history.append(HistoryPoint(time: st.time, hotspot: hot,
-                                    cpu: shown["cpu"] ?? st.groups["cpu"]?.mean, gpu: shown["gpu"] ?? st.groups["gpu"]?.mean,
-                                    rpm: st.fans.map(\.actualRPM)))
-        if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
-    }
-
     // MARK: Actions
 
     private func send(_ request: ThermalRequest, reloadConfig: Bool = false) {
@@ -244,7 +297,7 @@ final class AppModel {
 
     func setProfile(_ id: String) { send(.setProfile(id: id), reloadConfig: true) }
     func boost(seconds: Double?) { send(.boost(seconds: seconds)) }
-    func setModifier(_ id: String, on: Bool) { send(.setModifier(id: id, on: on, seconds: nil)) }
+    func setModifier(_ id: String, on: Bool, seconds: Double? = nil) { send(.setModifier(id: id, on: on, seconds: seconds)) }
     /// Pins one fan, or both while they are locked together.
     func setFan(_ index: Int, mode: FanMode?) {
         let targets = fansLocked ? (status?.fans.map(\.index) ?? [index]) : [index]

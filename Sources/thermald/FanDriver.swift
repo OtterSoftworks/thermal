@@ -69,6 +69,16 @@ final class FanDriver {
 
     var isUnlocking: Bool { unlockStartedAt != nil }
 
+    /// Times another writer changed a target we had set (see `apply`).
+    private var overwrites: [Double] = []
+
+    /// True when our fan targets were overwritten 3+ times in the last 2 minutes: another fan
+    /// tool is writing to the SMC at the same time.
+    var overwrittenRecently: Bool {
+        let now = Date().timeIntervalSinceReferenceDate
+        return overwrites.filter { now - $0 < 120 }.count >= 3
+    }
+
     /// Applies one command per fan.
     /// - Returns: true while some fan is still waiting to enter manual mode; the caller
     ///   should call again ~100 ms later.
@@ -107,6 +117,11 @@ final class FanDriver {
             let current = try? smc.readDouble("F\(i)Tg")
             if let last = lastWritten[i], abs(last - target) < 20, let current, abs(current - last) < 1 {
                 continue // unchanged, and nobody overwrote it
+            }
+            if let last = lastWritten[i], let current, abs(current - last) >= 1 {
+                let now = Date().timeIntervalSinceReferenceDate
+                overwrites = overwrites.filter { now - $0 < 120 } + [now]
+                if overwrites.count == 3 { Log.notice("fan \(i): target overwritten by another program (\(Int(current)) instead of \(Int(last)))") }
             }
             do {
                 try smc.write("F\(i)Tg", value: target)

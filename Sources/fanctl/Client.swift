@@ -30,6 +30,13 @@ enum DaemonClient {
         return try ThermalJSON.decoder().decode(ThermalStatus.self, from: data)
     }
 
+    static func history(seconds: Double, maxPoints: Int) throws -> HistoryReply {
+        var data: Data?
+        try withProxy { $0.history(seconds: seconds, maxPoints: maxPoints) { data = $0 } }
+        guard let data else { throw ClientError(description: "no history yet") }
+        return try ThermalJSON.decoder().decode(HistoryReply.self, from: data)
+    }
+
     @discardableResult
     static func perform(_ request: ThermalRequest) throws -> Data? {
         let payload = try ThermalJSON.encoder().encode(request)

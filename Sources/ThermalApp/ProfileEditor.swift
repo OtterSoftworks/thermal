@@ -464,6 +464,7 @@ struct CurveEditor: View {
     let isActive: Bool
     private let draggingState = State<Int?>(wrappedValue: nil)
     private let advancedState = State(wrappedValue: false)
+    private let sourcePickerState = State(wrappedValue: false)
 
     static let tempRange: ClosedRange<Double> = 30...105
 
@@ -499,10 +500,17 @@ struct CurveEditor: View {
                         Text("CPU only, category average").tag(SensorSource(["group:cpu"], aggregate: .typical))
                         Text("GPU only, category average").tag(SensorSource(["group:gpu"], aggregate: .typical))
                         if !Self.knownSources.contains(curve.source) {
-                            Text("Custom: \(curve.source.inputs.joined(separator: " + ")) (\(curve.source.aggregate.rawValue))").tag(curve.source)
+                            Text(SensorSourcePicker.describe(curve.source, sensors: model.detail?.sensors ?? [])).tag(curve.source)
                         }
                     }
                     .labelsHidden().fixedSize()
+                    Button("Other sensor…") { sourcePickerState.wrappedValue = true }
+                        .popover(isPresented: sourcePickerState.projectedValue) {
+                            SensorSourcePicker { picked in
+                                curve.source = picked
+                                sourcePickerState.wrappedValue = false
+                            }
+                        }
                 }
             }
 
@@ -758,5 +766,68 @@ struct LiveCurveMarker: View {
                 }
             }
         }
+    }
+}
+
+/// Any sensor group (average with hot-spot floor) or single sensor as a curve input, like
+/// Macs Fan Control's "sensor-based" mode. Lists live values so you can see what you pick.
+struct SensorSourcePicker: View {
+    @Environment(AppModel.self) private var model
+    let pick: (SensorSource) -> Void
+    private let query = State(wrappedValue: "")
+
+    static func describe(_ s: SensorSource, sensors: [SensorReading]) -> String {
+        let names = s.inputs.map { input -> String in
+            if input.hasPrefix("group:") { return SensorCatalog.groupNames[String(input.dropFirst(6))] ?? input }
+            return sensors.first { $0.id == input }?.name ?? input
+        }
+        let how = s.aggregate == .typical ? "average" : s.aggregate == .max ? "hottest" : s.aggregate.rawValue
+        return "\(names.joined(separator: " + ")) (\(how))"
+    }
+
+    var body: some View {
+        let sensors = (model.detail?.sensors ?? []).filter { searchMatches(query.wrappedValue, [$0.name, $0.id, $0.group]) }
+        let groups = ["cpu", "cpu.p", "cpu.e", "gpu", "soc", "memory", "storage", "battery"]
+            .filter { g in searchMatches(query.wrappedValue, [g, SensorCatalog.groupNames[g] ?? g]) }
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Search sensors", text: query.projectedValue).textFieldStyle(.roundedBorder)
+            List {
+                Section("Groups (average, with a hot-spot floor)") {
+                    ForEach(groups, id: \.self) { g in
+                        Button {
+                            pick(SensorSource(["group:" + g], aggregate: .typical))
+                        } label: {
+                            HStack {
+                                Text(SensorCatalog.groupNames[g] ?? g)
+                                Spacer()
+                                if let v = model.detail?.groups[g]?.mean { Text(model.temp(v)).monospacedDigit().foregroundStyle(.secondary) }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Section("Single sensor") {
+                    if model.detail == nil { Text("Loading…").foregroundStyle(.secondary) }
+                    ForEach(sensors, id: \.id) { r in
+                        Button {
+                            pick(SensorSource([r.id], aggregate: .max))
+                        } label: {
+                            HStack {
+                                Text(r.name)
+                                Text(SensorCatalog.groupNames[r.group] ?? r.group).font(.caption).foregroundStyle(.tertiary)
+                                Spacer()
+                                Text(model.temp(r.celsius)).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(width: 380, height: 380)
+            Text("A single sensor reacts to every spike; raise Smoothing under Advanced if the fans hunt.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .task { await model.loadDetailOnce() }
     }
 }
