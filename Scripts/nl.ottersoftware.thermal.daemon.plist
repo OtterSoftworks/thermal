@@ -3,12 +3,12 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>local.thermal.daemon</string>
+    <string>nl.ottersoftware.thermal.daemon</string>
     <key>Program</key>
-    <string>/Library/PrivilegedHelperTools/local.thermal.daemon</string>
+    <string>/Library/PrivilegedHelperTools/nl.ottersoftware.thermal.daemon</string>
     <key>MachServices</key>
     <dict>
-        <key>local.thermal.daemon</key>
+        <key>nl.ottersoftware.thermal.daemon</key>
         <true/>
     </dict>
     <key>RunAtLoad</key>

@@ -11,6 +11,8 @@ struct MenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ConflictBanner().padding(.horizontal, 12).padding(.top, 10)
+            SelfCheckBanner().padding(.horizontal, 12).padding(.top, 6)
+            ActionErrorBanner().padding(.horizontal, 12).padding(.top, 6)
             if let st = model.status {
                 header(st)
                 Divider().padding(.vertical, 6)
@@ -128,7 +130,8 @@ struct MenuContent: View {
                 SectionTitle("Modifiers").padding(.top, 4)
                 ForEach(modifiers) { m in
                     let entry = st.modifiers.first { $0.id == m.id }
-                    MenuRow(m.name + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : ($0.because.map { " · " + $0 } ?? "") } ?? ""),
+                    MenuRow(m.name + (model.isModifierAuto(m.id) ? " · auto" : "")
+                            + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : ($0.because.map { " · " + $0 } ?? "") } ?? ""),
                             systemImage: m.maxPercent != nil ? "speaker.wave.1" : "hammer",
                             checked: model.isModifierOn(m.id)) {
                         model.setModifier(m.id, on: !model.isModifierOn(m.id))
@@ -310,6 +313,85 @@ struct ConflictBanner: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+        }
+    }
+}
+
+/// The last failed action, shown for a while (dismissable).
+struct ActionErrorBanner: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let message = model.actionError {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button { model.dismissActionError() } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
+        }
+    }
+}
+
+/// Shown when the last self-check failed (e.g. after a macOS update changed the fan handover).
+struct SelfCheckBanner: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let failure = model.summary?.selfTestFailure {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "stethoscope").foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Fan control self-check failed").font(.callout.weight(.semibold))
+                    Text(failure + ". macOS keeps managing the fans where Thermal can't. Settings › Self-check has details.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.10)))
+        }
+    }
+}
+
+/// Settings: run the self-check and show the last result.
+struct SelfCheckView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let report = model.status?.selfTest
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Spins the fans up for a few seconds, then hands them back to macOS, to confirm fan control works. Runs by itself after each macOS update.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(report?.running == true ? "Running…" : "Run Self-Check") { model.runSelfTest() }
+                    .disabled(report?.running == true || model.status == nil)
+            }
+            if let report {
+                HStack(spacing: 6) {
+                    switch report.passed {
+                    case true?: Label("Passed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    case false?: Label("Failed", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+                    case nil: Label("Running", systemImage: "hourglass")
+                    }
+                    Text(report.started, format: .dateTime.day().month().hour().minute())
+                        .foregroundStyle(.secondary)
+                    if report.automatic { Text("· after a macOS update").foregroundStyle(.secondary) }
+                }
+                .font(.callout)
+                ForEach(Array(report.steps.enumerated()), id: \.offset) { _, step in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: step.ok ? "checkmark" : "xmark").foregroundStyle(step.ok ? .green : .red)
+                        Text(step.name).frame(width: 150, alignment: .leading)
+                        Text(step.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption)
+                }
+            }
         }
     }
 }

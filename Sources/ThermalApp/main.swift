@@ -7,3 +7,4 @@ app.setActivationPolicy(.accessory) // menu bar only, no Dock icon
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.run()
+

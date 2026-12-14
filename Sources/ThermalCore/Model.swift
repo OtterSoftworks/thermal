@@ -198,6 +198,8 @@ public struct ThermalConfig: Codable, Hashable, Sendable {
     public var timing: Timing?
     /// Workload detection rules; nil means the built-in library (`BuiltIn.workloads`).
     public var workloads: [WorkloadRule]?
+    /// Learn-mode suggestions the user dismissed (process names).
+    public var dismissedSuggestions: [String]?
     /// Automation rules; nil means the built-in set (`BuiltIn.rules`).
     public var rules: [AutomationRule]?
     public var effectiveRules: [AutomationRule] { rules ?? BuiltIn.rules }

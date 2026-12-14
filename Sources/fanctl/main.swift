@@ -25,6 +25,9 @@ func usage() -> Never {
       fanctl config get | set FILE      Read or replace the daemon's JSON config
       fanctl sensors                    Named sensors and group summary (direct, no daemon)
       fanctl fanmap [--seconds N]       Experiment: which sensors each fan cools (~5 min, loud)
+      fanctl learn [add NAME [MODIFIER] | dismiss NAME]   Busy processes no workload knows (default modifier: build)
+      fanctl doctor [--last]            Check that fan control works (spins the fans ~15 s); --last: last result
+      fanctl bench [--minutes N] [--profile ID]   Same CPU load under Apple Auto and a profile; compare
       fanctl diag …                     Low-level SMC diagnostics (see `fanctl diag`)
 
     Shortcuts / launchers: open "thermal://boost?minutes=15", thermal://profile/silent, thermal://open/control
@@ -381,6 +384,15 @@ do {
 
     case "fanmap":
         cmdFanMap(rest)
+    case "learn":
+        try cmdLearn(rest)
+
+    case "doctor":
+        try cmdDoctor(rest)
+
+    case "bench":
+        try cmdBench(rest)
+
     case "diag":
         runDiag(rest)
 

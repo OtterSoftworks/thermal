@@ -6,9 +6,16 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
     private var status: StatusController?
+    /// URLs that arrive before launch finishes (a cold launch by `open thermal://…`).
+    private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         status = StatusController(model: model)
+        if !pendingURLs.isEmpty {
+            let urls = pendingURLs
+            pendingURLs = []
+            application(NSApp, open: urls)
+        }
         HotKeyCenter.shared.onPress = { [weak self] key in self?.perform(key.action) }
         HotKeyCenter.shared.registerAll()
         if NotificationKind.allCases.contains(where: { model.notifier.isOn($0) }) { model.notifier.requestAuthorization() }
@@ -16,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// thermal:// URLs (Shortcuts "Open URL", `open thermal://boost`, launchers).
     func application(_ application: NSApplication, open urls: [URL]) {
+        guard status != nil else { pendingURLs += urls; return }
         for url in urls {
             guard let action = AppAction(url: url) else { NSLog("Thermal: ignored URL \(url)"); continue }
             if action.changesFans && !AppAction.linksAllowed {

@@ -36,7 +36,10 @@ final class ConnectionHandler: NSObject, ThermalDaemonXPC {
     }
 
     func status(detail: Bool, reply: @escaping (Data?) -> Void) {
-        DispatchQueue.main.async { reply(daemon.statusData(detail: detail)) }
+        // Learn-mode suggestions can name other users' tools (from their command lines):
+        // administrators only, like every change.
+        let admin = isAdmin(uid: uid)
+        DispatchQueue.main.async { reply(daemon.statusData(detail: detail, includeSuggestions: admin)) }
     }
 
     func history(seconds: Double, maxPoints: Int, reply: @escaping (Data?) -> Void) {

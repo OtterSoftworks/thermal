@@ -2,7 +2,7 @@ import Foundation
 
 public enum ThermalService {
     /// launchd label and XPC Mach service name of the root daemon.
-    public static let daemonLabel = "local.thermal.daemon"
+    public static let daemonLabel = "nl.ottersoftware.thermal.daemon"
     public static let configURL = URL(fileURLWithPath: "/Library/Application Support/Thermal/config.json")
 }
 
@@ -62,6 +62,8 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
     public var autoModifiers: [String]?
     /// Name of the rule that set the profile, if any.
     public var profileRule: String?
+    /// Set when the last self-check failed: fan control may not work on this macOS version.
+    public var selfTestFailure: String?
     /// Other fan tools found running, or "another program" when our targets get overwritten.
     public var conflicts: [String]?
     /// Smoothed CPU / GPU averages (for a menu bar label showing one of them).
@@ -86,6 +88,9 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
         gpu = status.displayGroups?["gpu"] ?? status.groups["gpu"]?.mean
         conflicts = status.conflicts
         profileRule = status.profileRule
+        if let r = status.selfTest, r.passed == false {
+            selfTestFailure = r.firstFailure.map { "\($0.name): \($0.detail)" }
+        }
         // pressure and autoModifiers are push-only; callers carry them over.
     }
 
@@ -95,7 +100,7 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
         if emergency != old.emergency || boosting != old.boosting || profileID != old.profileID
             || hotspotSource != old.hotspotSource || trend != old.trend || pressure != old.pressure
             || autoModifiers != old.autoModifiers || profileRule != old.profileRule
-            || conflicts != old.conflicts { return true }
+            || conflicts != old.conflicts || selfTestFailure != old.selfTestFailure { return true }
         if (maxRPM < 1) != (old.maxRPM < 1) || abs(maxRPM - old.maxRPM) >= 100 { return true }
         func moved(_ a: Double?, _ b: Double?) -> Bool {
             switch (a, b) {
@@ -121,6 +126,9 @@ public enum ThermalRequest: Codable, Sendable {
     case putConfig(ThermalConfig)
     /// The menu bar app's view of the user session (apps, call, displays), sent on change.
     case setUserContext(UserContext)
+    /// Run the fan control self-check (spins the fans for ~15 s). Progress and result appear
+    /// in `ThermalStatus.selfTest`.
+    case runSelfTest
 }
 
 public struct FanStatus: Codable, Hashable, Sendable {
@@ -207,6 +215,12 @@ public struct ThermalStatus: Codable, Sendable {
     public var conditionHolds: [String: [Bool?]]?
     /// Other fan tools found running (see ThermalSummary.conflicts).
     public var conflicts: [String]?
+    /// True while your profile pick overrides a matching profile rule.
+    public var profilePinned: Bool?
+    /// The last (or running) self-check.
+    public var selfTest: SelfTestReport?
+    /// Learn mode: busy processes no workload rule knows (not dismissed).
+    public var suggestions: [WorkloadSuggestion]?
     /// The profile picked in the menu/CLI (the default when no rule decides).
     public var defaultProfileID: String?
     public var overrides: [Int: FanMode]
@@ -248,6 +262,9 @@ public struct ThermalStatus: Codable, Sendable {
         self.profileRule = nil
         self.conditionHolds = nil
         self.conflicts = nil
+        self.profilePinned = nil
+        self.selfTest = nil
+        self.suggestions = nil
         self.defaultProfileID = nil
         self.overrides = overrides
         self.emergency = emergency

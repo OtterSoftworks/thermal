@@ -24,7 +24,10 @@ struct ControlPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            NowDrivingStrip { selectionState.wrappedValue = $0 }
+            NowDrivingStrip { tag in model.navigate { selectionState.wrappedValue = tag } }
+                // Fix the selection once, so a rule or hotkey switching profiles doesn't swap
+                // the editor (and its unsaved draft) underneath you.
+                .onAppear { if selection == nil { selectionState.wrappedValue = "p:" + (model.status?.profileID ?? "balanced") } }
             Divider()
             HSplitView {
                 VStack(spacing: 0) {
@@ -71,7 +74,15 @@ struct ControlPage: View {
         let matching = Set(model.status?.matchingRules ?? [])
         let onMods = Set(model.status?.modifiers.map(\.id) ?? [])
 
-        return List(selection: selectionState.projectedValue) {
+        // Leaving an editor with unsaved changes asks first (the List shows the new row only
+        // once the change goes through).
+        let selectionBinding = Binding<String?>(
+            get: { selectionState.wrappedValue },
+            set: { new in
+                guard new != selectionState.wrappedValue else { return }
+                model.navigate { selectionState.wrappedValue = new }
+            })
+        return List(selection: selectionBinding) {
             if !builtIn.isEmpty || !own.isEmpty {
                 Section(isExpanded: expanded("profiles")) {
                     ForEach(builtIn + own) { p in
@@ -101,23 +112,38 @@ struct ControlPage: View {
                     }
                 } header: { SectionHeader(title: "Rules", detail: "\(rules.filter(\.enabled).count) of \(rules.count) on") }
             }
+            suggestedSection(query: q)
         }
         .listStyle(.sidebar)
+    }
+
+    /// Learn mode: busy processes no workload rule knows.
+    @ViewBuilder private func suggestedSection(query: String) -> some View {
+        let suggestions: [WorkloadSuggestion] = (model.status?.suggestions ?? []).filter { searchMatches(query, [$0.name]) }
+        if !suggestions.isEmpty {
+            Section(isExpanded: expanded("suggested")) {
+                ForEach(suggestions) { (s: WorkloadSuggestion) in
+                    ListRow(title: s.name, symbol: "lightbulb", dim: false, status: nil,
+                            note: "busy " + formatDuration(s.heavySeconds))
+                        .tag("s:" + s.name)
+                }
+            } header: { SectionHeader(title: "Suggested", detail: "busy, unknown to detection") }
+        }
     }
 
     private var profileActions: some View {
         let id = selectedProfileID
         return HStack(spacing: 4) {
-            Button { duplicate(id) } label: { Image(systemName: "plus.square.on.square") }
+            Button { model.navigate { duplicate(id) } } label: { Image(systemName: "plus.square.on.square") }
                 .help("Duplicate the selected profile").disabled(id == nil)
-            Button { delete(id) } label: { Image(systemName: "minus") }
+            Button { model.navigate { delete(id) } } label: { Image(systemName: "minus") }
                 .help("Delete (your own profiles only, not the active one)")
-                .disabled(id.map { isBuiltIn($0) || $0 == model.status?.profileID } ?? true)
-            Button { newRule() } label: { Image(systemName: "wand.and.stars") }
+                .disabled(id.map { deleteBlocker($0) != nil } ?? true)
+            Button { model.navigate { newRule() } } label: { Image(systemName: "wand.and.stars") }
                 .help("New automation rule")
             Spacer()
             Menu {
-                Button("Import profile…") { importProfile() }
+                Button("Import profile…") { model.navigate { importProfile() } }
                 Button("Export selected profile…") { exportProfile(id) }.disabled(id == nil)
             } label: { Image(systemName: "square.and.arrow.up.on.square") }
                 .menuStyle(.borderlessButton).fixedSize()
@@ -146,6 +172,12 @@ struct ControlPage: View {
             if let r = c?.effectiveRules.first(where: { $0.id == key }) {
                 RuleDetail(rule: r, error: errorState.projectedValue) { selectionState.wrappedValue = $0.isEmpty ? nil : $0 }.id(r)
             } else { placeholder }
+        case "s:":
+            if let s = model.status?.suggestions?.first(where: { $0.name == key }) {
+                SuggestionDetail(suggestion: s) { selectionState.wrappedValue = $0 }
+            } else {
+                placeholder
+            }
         default:
             placeholder
         }
@@ -153,7 +185,7 @@ struct ControlPage: View {
 
     private func newRule() {
         let r = AutomationRule(id: "rule-" + UUID().uuidString.prefix(8).lowercased(), name: "New rule", enabled: false,
-                               priority: 50, conditions: [.onBattery], action: .profile(BuiltIn.silent.id))
+                               priority: 60, conditions: [.onBattery], action: .profile(BuiltIn.silent.id))
         save { $0.rules = $0.effectiveRules + [r] }
         selectionState.wrappedValue = "r:" + r.id
     }
@@ -195,8 +227,20 @@ struct ControlPage: View {
         selectionState.wrappedValue = "p:" + copy.id
     }
 
+    /// Why a profile can't be deleted (nil = it can).
+    private func deleteBlocker(_ id: String) -> String? {
+        if isBuiltIn(id) { return "Built-in profiles can't be deleted." }
+        if id == model.status?.profileID { return "It is in use; switch to another profile first." }
+        if id == model.config?.activeProfile { return "It is your base profile; pick another one first." }
+        if let r = model.config?.effectiveRules.first(where: { if case .profile(let p) = $0.action { return p == id } else { return false } }) {
+            return "Rule “\(r.name)” switches to it; change or delete that rule first."
+        }
+        return nil
+    }
+
     private func delete(_ id: String?) {
-        guard let id, !isBuiltIn(id), id != model.status?.profileID else { return }
+        guard let id else { return }
+        if let reason = deleteBlocker(id) { model.report(message: reason); return }
         save { $0.profiles.removeAll { $0.id == id } }
         selectionState.wrappedValue = nil
     }
@@ -258,6 +302,10 @@ struct ProfileEditor: View {
     private var builtIn: Profile? { BuiltIn.profiles.first { $0.id == stored.id } }
 
     var body: some View {
+        content.tracksUnsavedEdit(key: "p:" + stored.id, name: draft.name, dirty: draft != stored)
+    }
+
+    @ViewBuilder private var content: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {

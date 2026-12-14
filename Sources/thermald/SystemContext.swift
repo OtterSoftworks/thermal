@@ -47,7 +47,7 @@ final class SystemContext {
 
     func setUser(_ user: UserContext) {
         var u = user
-        u.reportedAt = Date()
+        u.reportedAt = MonotonicClock.date
         context.user = u
     }
 
@@ -72,7 +72,7 @@ final class SystemContext {
     }
 
     private func refreshLid(force: Bool = false) {
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = MonotonicClock.now
         guard force || now - lastLidRead >= 10 else { return }
         lastLidRead = now
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))

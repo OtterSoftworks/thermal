@@ -297,7 +297,7 @@ func runDiag(_ args: [String]) {
         guard pos.count >= 2, let fan = Int(pos[0]), let rpm = Double(pos[1]) else { diagUsage() }
         cmdTest(smc, fan: fan, rpm: rpm, seconds: pos.count > 2 ? Int(pos[2]) ?? 10 : 10, forceUnlock: rest.contains("--unlock"))
     case "handoff": cmdHandoff(smc)
-    case "bench": cmdBench()
+    case "bench": cmdMicroBench()
     case "aggr": cmdAggregates(seconds: Int(rest.first ?? "") ?? 20)
     case "procbench": cmdProcBench()
     case "auto":
@@ -332,7 +332,7 @@ func measure(_ n: Int, _ body: () -> Void) -> (wall: Double, cpu: Double) {
     return (Double(w1 - w0) / Double(n) / 1000, Double(c1 - c0) / Double(n) / 1000)
 }
 
-func cmdBench() {
+func cmdMicroBench() {
     guard let reader = try? SensorReader() else { print("cannot open SMC"); return }
     let control = reader.plan(for: ThermalConfig.default.sensorNeed)
     var need = SensorNeed(); need.groups = ["die"]

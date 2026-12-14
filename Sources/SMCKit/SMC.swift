@@ -151,6 +151,18 @@ public final class SMC {
         return d
     }
 
+    /// On a crash, zero these keys in order (see `csmc_crash_guard_install`). Keys that don't
+    /// exist are skipped.
+    public func installCrashGuard(zeroing keys: [String]) {
+        var codes: [UInt32] = [], sizes: [UInt32] = []
+        for key in keys {
+            guard let info = try? keyInfo(key) else { continue }
+            codes.append(FourCC.encode(key))
+            sizes.append(UInt32(info.size))
+        }
+        csmc_crash_guard_install(conn, codes, sizes, Int32(codes.count))
+    }
+
     public func write(_ key: String, bytes: [UInt8]) throws {
         let info = try keyInfo(key)
         guard bytes.count == info.size else { throw SMCError.sizeMismatch(key: key, expected: info.size, got: bytes.count) }

@@ -33,7 +33,14 @@ public final class ProcessSampler {
             let name = withUnsafePointer(to: &raw) {
                 $0.withMemoryRebound(to: CChar.self, capacity: size) { String(cString: $0) }
             }
-            out.append(ProcessSample(pid: p.pid, ppid: p.ppid, start: p.start_usec, cpuNanos: p.cpu_ns, name: name))
+            var rawArgs = p.args
+            let argsSize = MemoryLayout.size(ofValue: rawArgs)
+            let args = withUnsafePointer(to: &rawArgs) {
+                $0.withMemoryRebound(to: CChar.self, capacity: argsSize) { String(cString: $0) }
+            }
+            out.append(ProcessSample(pid: p.pid, ppid: p.ppid, start: p.start_usec, cpuNanos: p.cpu_ns,
+                                     childNanos: p.child_ns, name: name,
+                                     args: args.isEmpty ? [] : args.lowercased().split(separator: " ").map(String.init)))
         }
         return out
     }

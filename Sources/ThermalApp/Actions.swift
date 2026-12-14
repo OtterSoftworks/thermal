@@ -274,6 +274,8 @@ final class Notifier {
         }
     }
 
+    private var conflictNotified: [String: Date] = [:]
+
     func handle(_ s: ThermalSummary) {
         defer { last = s }
         guard let old = last else { return } // nothing to compare with on the first summary
@@ -285,7 +287,14 @@ final class Notifier {
                  "macOS is limiting performance to manage heat.", sound: false)
         }
         if isOn(.conflict), let c = s.conflicts, !c.isEmpty, c != (old.conflicts ?? []) {
-            post("Another fan tool is active", c.joined(separator: ", ") + ". Quit it so the two don't fight over the fans.", sound: false)
+            // Entries come and go (an overwrite seen, then not): each one notifies at most
+            // once per 30 minutes.
+            let now = Date()
+            let fresh = c.filter { now.timeIntervalSince(conflictNotified[$0] ?? .distantPast) > 1800 }
+            if !fresh.isEmpty {
+                for entry in c { conflictNotified[entry] = now }
+                post("Another fan tool is active", c.joined(separator: ", ") + ". Quit it so the two don't fight over the fans.", sound: false)
+            }
         }
         if isOn(.autoModifier) {
             let new = Set(s.autoModifiers ?? []).subtracting(old.autoModifiers ?? [])
@@ -336,6 +345,9 @@ struct HotKeySettings: View {
             }
         }
         Text("Global: they work in any app. Saved in this Mac's user settings.").font(.caption).foregroundStyle(.secondary)
+            // Leaving Settings (or closing the window) mid-recording must not leave the key
+            // monitor swallowing every key press in the app.
+            .onDisappear { if recording.wrappedValue != nil || monitor.wrappedValue != nil { stop() } }
     }
 
     private func toggleRecording(_ action: HotKeyAction) {

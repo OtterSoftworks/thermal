@@ -67,7 +67,8 @@ public enum Condition: Codable, Hashable, Sendable {
         case .appRunning(let apps): return apps.contains { c.user.runningApps.contains($0) }
         case .appFrontmost(let apps): return apps.contains { c.user.frontmostApp.contains($0) }
         case .timeWindow(let from, let to):
-            return from <= to ? (c.minuteOfDay >= from && c.minuteOfDay < to)
+            if from == to { return true } // "08:00 to 08:00" = all day
+            return from < to ? (c.minuteOfDay >= from && c.minuteOfDay < to)
                               : (c.minuteOfDay >= from || c.minuteOfDay < to)
         }
     }
@@ -151,9 +152,14 @@ public struct RuleEngine: Sendable {
         public var modifiers: Set<String>
         /// IDs of all matching rules.
         public var matching: [String]
+        /// True while a hand-picked profile overrides the matching profile rules.
+        public var pinned: Bool = false
     }
 
-    private var lastMatching: [String]?
+    /// Matching profile rules last tick (the pin is cleared when this set changes).
+    private var lastProfileKey: Set<String>?
+    /// Whether any profile rule matched last tick (before the pin is applied).
+    private var profileRuleMatches = false
     /// Profile picked by hand while rules were matching.
     public private(set) var manualPin: String?
 
@@ -171,8 +177,21 @@ public struct RuleEngine: Sendable {
         let fresh = Self.userContextFresh(context, now: now)
         let matching = rules.filter { $0.matches(context, userContextFresh: fresh) }
         let ids = matching.map(\.id).sorted()
-        if let last = lastMatching, last != ids { manualPin = nil } // situation changed
-        lastMatching = ids
+
+        // The pin lasts until the *profile* rules that match change. Modifier rules (a call
+        // starting) don't count, nor does the app's report going stale (e.g. after a long
+        // sleep): rules that need it keep their previous state for this comparison.
+        var key = Set<String>()
+        for r in rules where r.enabled {
+            guard case .profile = r.action else { continue }
+            if !fresh && r.conditions.contains(where: \.needsUserContext) {
+                if lastProfileKey?.contains(r.id) == true { key.insert(r.id) }
+            } else if r.matches(context, userContextFresh: fresh) {
+                key.insert(r.id)
+            }
+        }
+        if let last = lastProfileKey, last != key { manualPin = nil }
+        lastProfileKey = key
 
         var profileRule: AutomationRule?
         var modifiers = Set<String>()
@@ -186,14 +205,16 @@ public struct RuleEngine: Sendable {
         }
         var profile: String?
         if case .profile(let id)? = profileRule?.action { profile = id }
-        if manualPin != nil { profile = nil; profileRule = nil }
-        return Result(profile: profile, profileRule: profileRule, modifiers: modifiers, matching: ids)
+        profileRuleMatches = profileRule != nil
+        let pinned = manualPin != nil && profileRuleMatches
+        if pinned { profile = nil; profileRule = nil }
+        return Result(profile: profile, profileRule: profileRule, modifiers: modifiers, matching: ids, pinned: pinned)
     }
 
-    /// Called when the user picks a profile by hand. If a rule currently decides the profile,
-    /// the manual choice wins until the matching rules change.
-    public mutating func userPickedProfile(whileRuleActive: Bool) {
-        manualPin = whileRuleActive ? "manual" : nil
+    /// Called when the user picks a profile by hand. If a profile rule matches, the manual
+    /// choice wins until the matching profile rules change (picking again keeps it pinned).
+    public mutating func userPickedProfile() {
+        manualPin = profileRuleMatches ? "manual" : nil
     }
 }
 

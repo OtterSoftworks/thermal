@@ -57,6 +57,10 @@ final class DaemonClient: @unchecked Sendable {
                 return
             }
             body(proxy, finish)
+            // A daemon that is wedged (or a reply that never comes) must not hang the app.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+                finish(.failure(DaemonError(message: "The Thermal daemon did not answer in time.")))
+            }
         }
     }
 

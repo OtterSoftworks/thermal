@@ -27,13 +27,19 @@ final class Daemon {
     private var emergency = EmergencyGuard()
     private var tracker = ModifierTracker()
 
-    private var overrides: [Int: FanMode] = [:] { didSet { saveManualState() } }
+    private var overrides: [Int: FanMode] = [:] {
+        didSet {
+            saveManualState()
+            // A pinned curve may use sensors no profile needs.
+            controlPlan = sensors.plan(for: config.sensorNeed(overrides: Array(overrides.values)))
+        }
+    }
     /// Manually switched modifiers: id → expiry (reference-date seconds), or nil for "until off".
     private var manualModifiers: [String: Double?] = [:] { didSet { saveManualState() } }
     private var restoringManualState = false
     // 24 h history (see HistoryStore), saved every 10 min, on sleep and on shutdown.
     private var history = HistoryStore()
-    private var historySavedAt = Date().timeIntervalSinceReferenceDate
+    private var historySavedAt = MonotonicClock.now
     private var historyProfile: String?
     private var historyPhases: [String: String] = [:]
     private var historyEmergency = false
@@ -47,6 +53,9 @@ final class Daemon {
     private var lastCommands: [FanCommand]
     private var retrying = false
     private var suspended = false
+    /// Running self-check, and the last report (also while running).
+    fileprivate var selfTest: SelfTestRun?
+    fileprivate var selfTestReport: SelfTestReport?
     private var timer: DispatchSourceTimer?
     private var interval = Daemon.activeInterval
     private var controlPlan: SensorReader.Plan
@@ -81,9 +90,17 @@ final class Daemon {
 
     /// Subscribed clients (menu bar apps) and the summary they were last sent.
     private var subscribers: [ObjectIdentifier: NSXPCConnection] = [:]
+    /// Subscription order, oldest first (for evicting a user's oldest subscription).
+    private var subscriberOrder: [ObjectIdentifier] = []
     private var lastPushed: ThermalSummary?
     private var wantSince: Double?
     private var idleSince: Double?
+    /// When control data (safety source or a curve's source) went missing.
+    private var noDataSince: Double?
+    private var blindLogged = false
+    /// Fan speeds read once per tick (history, summary).
+    private var tickRPM: [Double] = []
+    private var lastProfileID: String?
     /// Extra status text for the engage delay / release grace.
     private var transitionNote: String?
     private var detailCache: (time: Double, snapshot: SensorSnapshot)?
@@ -126,10 +143,22 @@ final class Daemon {
             history = h
             Log.info("history: \(h.count) samples restored")
         }
-        if let saved = ManualState.load() {
+        let crashLoop = CrashLoopGuard.recordStart()
+        if crashLoop {
+            Log.error("crashing repeatedly: not restoring pins and manual modifiers")
+            try? FileManager.default.removeItem(at: ManualState.url)
+        }
+        selfTestReport = SelfTestStore.load()
+        if selfTestReport?.os != SelfTestStore.currentOS {
+            // New macOS (or first run): check that fan control still works, once things settle.
+            scheduleAutomaticSelfTest(after: 120)
+        }
+        // Up for 5 minutes: the crash streak is over.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300) { CrashLoopGuard.clear() }
+        if !crashLoop, let saved = ManualState.load() {
             restoringManualState = true
             overrides = saved.overrides.filter { $0.key >= 0 && $0.key < driver.count }
-            let now = Date().timeIntervalSinceReferenceDate
+            let now = MonotonicClock.now
             manualModifiers = saved.modifiers.filter { _, until in until.map { $0 > now } ?? true }
             restoringManualState = false
             if !overrides.isEmpty || !manualModifiers.isEmpty {
@@ -150,14 +179,16 @@ final class Daemon {
 
     func shutdown(reason: String) {
         timer?.cancel()
-        saveHistory()
         driver.releaseAll(reason: reason)
+        CrashLoopGuard.clear()
+        saveHistory()
     }
 
     func willSleep() {
+        abortSelfTest("the Mac went to sleep")
         suspended = true
-        saveHistory()
         driver.releaseAll(reason: "system sleep")
+        saveHistory()
         for i in controllers.indices { controllers[i].reset(); fallbackControllers[i].reset() }
     }
 
@@ -178,12 +209,13 @@ final class Daemon {
 
     private func tick() {
         guard !suspended else { return }
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = MonotonicClock.now
         let snapshot = sensors.read(controlPlan)
         let temperature: (SensorSource) -> Double? = { snapshot.value($0) }
 
         // Expire timed manual modifiers, then update the stack (including cooldowns).
-        manualModifiers = manualModifiers.filter { _, until in until.map { $0 > now } ?? true }
+        let unexpired = manualModifiers.filter { _, until in until.map { $0 > now } ?? true }
+        if unexpired.count != manualModifiers.count { manualModifiers = unexpired } // didSet saves state
         if now - lastScan >= Daemon.idleInterval - 0.2 {
             lastScan = now
             let before = detector.activeModifiers
@@ -210,7 +242,7 @@ final class Daemon {
                 for id in before.subtracting(after) { Log.info("workload → \(id) off, cooldown starts") }
             }
         }
-        let rules = ruleEngine.evaluate(config.effectiveRules, context: system.update(now: now), now: Date())
+        let rules = ruleEngine.evaluate(config.effectiveRules, context: system.update(now: now), now: Date(timeIntervalSinceReferenceDate: now))
         if rules.matching != ruleResult?.matching {
             Log.info("rules matching: \(rules.matching.isEmpty ? "none" : rules.matching.joined(separator: ", "))"
                      + (rules.profile.map { " → profile \($0)" } ?? ""))
@@ -224,6 +256,20 @@ final class Daemon {
         let hotspot = snapshot.value(config.safety.source)
         let inEmergency = emergency.update(temperature: hotspot, safety: config.safety)
         let profile = rules.profile.flatMap { config.profile($0) } ?? config.profile(config.activeProfile) ?? BuiltIn.balanced
+
+        if profile.id != lastProfileID {
+            if lastProfileID != nil { for i in controllers.indices { controllers[i].reset() } }
+            lastProfileID = profile.id
+        }
+
+        // Missing safety data: a short gap holds the last commands; after 5 s the fans go back
+        // to macOS at once (no grace, no easing), because neither curves nor the emergency
+        // guard can work without readings and macOS has its own thermal management.
+        // (Only the safety source counts: a curve's own source may legitimately vanish, e.g. a
+        // GPU-only curve while the GPU is powered down; that fan then goes to macOS by itself.)
+        let missing = hotspot == nil
+        if missing { noDataSince = noDataSince ?? now } else { noDataSince = nil; blindLogged = false }
+        let blind = noDataSince.map { now - $0 >= 5 } ?? false
 
         var commands = (0..<driver.count).map { i in
             controllers[i].step(mode: overrides[i] ?? profile.mode(forFan: i), effect: effect,
@@ -244,7 +290,12 @@ final class Daemon {
         }
 
         let wasEmergency = last?.emergency ?? false
-        applyHandoverDelays(&commands, urgent: inEmergency || !overrides.isEmpty || !entries.isEmpty, now: now)
+        if missing && !blind {
+            commands = lastCommands // brief gap: keep doing what we did
+        }
+        applyHandoverDelays(&commands, urgent: inEmergency || !overrides.isEmpty || !entries.isEmpty,
+                            emergency: inEmergency, now: now)
+        if missing && !blind { transitionNote = "sensor data missing, holding" }
 
         if inEmergency {
             if !wasEmergency {
@@ -254,11 +305,31 @@ final class Daemon {
         } else if wasEmergency {
             Log.notice("emergency over")
         }
-        rampDown.apply(&commands, percentPerSecond: config.effectiveTiming.rampDownPercentPerSecond, now: now)
-        if rampDown.isEasing, transitionNote == nil { transitionNote = "easing down" }
+        // Self-check (fanctl doctor / after a macOS update). Emergency and missing sensors win.
+        var selfTesting = false
+        if selfTest != nil {
+            if inEmergency { abortSelfTest("emergency cooling started") }
+            else if blind { abortSelfTest("sensor data went missing") }
+            else if let cmds = selfTestStep(now: now) { commands = cmds; selfTesting = true; transitionNote = "self-check running" }
+        }
+        if selfTesting {
+            // Exact commands: no easing, and a release must reach macOS at once.
+        } else if blind {
+            if !blindLogged {
+                Log.error("sensor data missing for 5 s (safety source \(hotspot == nil ? "unreadable" : "ok")); fans back to macOS")
+                blindLogged = true
+            }
+            commands = Array(repeating: .system, count: driver.count)
+            idleSince = nil
+            transitionNote = "sensors unavailable, macOS controls the fans"
+        } else {
+            rampDown.apply(&commands, percentPerSecond: config.effectiveTiming.rampDownPercentPerSecond, now: now)
+            if rampDown.isEasing, transitionNote == nil { transitionNote = "easing down" }
+        }
 
         lastCommands = commands
         if driver.apply(commands) { scheduleRetry() }
+        tickRPM = (0..<driver.count).map { driver.actualRPM($0) }
         displayTemps.update(snapshot, now: now)
         let display = displayTemps.hottest.flatMap { v in displayTemps.hottestGroup.map { (celsius: v, group: $0) } }
         let trend = displayTemps.trend.trend
@@ -277,10 +348,12 @@ final class Daemon {
 
         // Adaptive rate: slow down only when nothing is happening and nothing is close.
         let busy = commands.contains { $0 != .system } || inEmergency || !entries.isEmpty || wantSince != nil
+            || selfTest != nil
             || rampDown.isEasing
-            || driver.isUnlocking || isNearThreshold(hotspot: hotspot, profile: profile)
-        let next = busy ? Daemon.activeInterval
-            : (!scanning && isFarBelowCurves(hotspot: hotspot, profile: profile)) ? Daemon.quietInterval : Daemon.idleInterval
+            || driver.isUnlocking
+        let headroom = thresholdHeadroom(snapshot: snapshot, hotspot: hotspot, profile: profile, effect: effect)
+        let next = busy || (headroom.map { $0 <= 8 } ?? false) ? Daemon.activeInterval
+            : (!scanning && (headroom.map { $0 >= 15 } ?? false)) ? Daemon.quietInterval : Daemon.idleInterval
         if next != interval { reschedule(next) }
 
         publishSummary()
@@ -289,6 +362,7 @@ final class Daemon {
     private func currentConflicts() -> [String]? {
         var c = conflictTools
         if driver.overwrittenRecently { c.append("another program is changing the fan speeds") }
+        if driver.unlockBlocked { c.append("fans refused manual mode; macOS keeps them for a few minutes") }
         return c.isEmpty ? nil : c
     }
 
@@ -296,7 +370,7 @@ final class Daemon {
 
     private func recordHistory(profile: Profile, entries: [ModifierTracker.Entry], emergency: Bool, now: Double, hottest: Double?) {
         history.record(HistorySample(time: now, cpu: displayTemps.values["cpu"], gpu: displayTemps.values["gpu"],
-                                     hotspot: hottest, rpm: (0..<driver.count).map { driver.actualRPM($0) }))
+                                     hotspot: hottest, rpm: tickRPM))
         func event(_ kind: String, _ text: String) { history.event(HistoryEvent(time: now, kind: kind, text: text)) }
         if profile.id != historyProfile {
             if historyProfile != nil {
@@ -331,7 +405,7 @@ final class Daemon {
 
     private func saveHistory() {
         history.flush()
-        historySavedAt = Date().timeIntervalSinceReferenceDate
+        historySavedAt = MonotonicClock.now
         do {
             try ThermalJSON.encoder().encode(history).write(to: Self.historyURL, options: .atomic)
         } catch {
@@ -340,7 +414,7 @@ final class Daemon {
     }
 
     func historyData(seconds: Double, maxPoints: Int) -> Data? {
-        let since = Date().timeIntervalSinceReferenceDate - min(max(seconds, 60), HistoryStore.span)
+        let since = MonotonicClock.now - min(max(seconds, 60), HistoryStore.span)
         var h = history
         h.flush() // include the bucket in progress
         let samples = h.query(since: since, maxPoints: min(max(maxPoints, 10), 2000))
@@ -350,8 +424,24 @@ final class Daemon {
 
     // MARK: Push to subscribers
 
+    /// Push targets are open to every local user. The limit is per user, so no one can take
+    /// the slots of another; a user's 5th subscription replaces their oldest (the app needs
+    /// one per session, so a stale one is the likely victim). Total = 4 × users logged in.
+    static let maxSubscribersPerUser = 4
+
     func addSubscriber(_ connection: NSXPCConnection) -> Data? {
-        subscribers[ObjectIdentifier(connection)] = connection
+        let id = ObjectIdentifier(connection)
+        if subscribers[id] == nil {
+            let uid = connection.effectiveUserIdentifier
+            let mine = subscriberOrder.filter { subscribers[$0]?.effectiveUserIdentifier == uid }
+            if mine.count >= Self.maxSubscribersPerUser, let oldest = mine.first {
+                Log.info("uid \(uid): \(mine.count) subscriptions, dropping the oldest")
+                subscribers[oldest] = nil
+                subscriberOrder.removeAll { $0 == oldest }
+            }
+            subscriberOrder.append(id)
+        }
+        subscribers[id] = connection
         lastPushed = nil // make sure the next change reaches the new subscriber
         let summary = currentSummary()
         return summary.flatMap { try? ThermalJSON.encoder().encode($0) }
@@ -359,11 +449,12 @@ final class Daemon {
 
     func removeSubscriber(_ connection: NSXPCConnection) {
         subscribers[ObjectIdentifier(connection)] = nil
+        subscriberOrder.removeAll { $0 == ObjectIdentifier(connection) }
     }
 
     private func currentSummary() -> ThermalSummary? {
         guard let l = last else { return nil }
-        let maxRPM = (0..<driver.count).map { driver.actualRPM($0) }.max() ?? 0
+        let maxRPM = tickRPM.max() ?? 0
         var s = ThermalSummary(hotspot: l.display?.celsius ?? l.hotspot,
                                hotspotSource: l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group },
                                trend: l.trend,
@@ -377,6 +468,9 @@ final class Daemon {
             return false
         }.map(\.modifier.name).sorted()
         s.profileRule = ruleResult?.profileRule?.name
+        if let r = selfTestReport, r.passed == false {
+            s.selfTestFailure = r.firstFailure.map { "\($0.name): \($0.detail)" }
+        }
         s.conflicts = currentConflicts()
         s.cpu = displayTemps.values["cpu"]
         s.gpu = displayTemps.values["gpu"]
@@ -395,9 +489,11 @@ final class Daemon {
     }
 
     /// Engage delay and release grace (see the constants). `urgent` skips the engage delay.
-    private func applyHandoverDelays(_ commands: inout [FanCommand], urgent: Bool, now: Double) {
+    private func applyHandoverDelays(_ commands: inout [FanCommand], urgent: Bool, emergency: Bool, now: Double) {
         let controlling = !driver.held.isEmpty || driver.isUnlocking
         transitionNote = nil
+        // The emergency holds 100 % regardless; the release grace starts fresh once it ends.
+        if emergency { idleSince = nil; wantSince = nil; return }
         if commands.contains(where: { $0 != .system }) {
             idleSince = nil
             guard !controlling && !urgent else { wantSince = nil; return }
@@ -422,18 +518,20 @@ final class Daemon {
     }
 
     /// True within 8 °C of the lowest curve start in use, or 15 °C of the safety trigger.
-    private func isFarBelowCurves(hotspot: Double?, profile: Profile) -> Bool {
-        guard let t = hotspot else { return false }
-        return !isNearThreshold(hotspot: t + 7, profile: profile) // near = start − 8, so far = start − 15
-    }
-
-    private func isNearThreshold(hotspot: Double?, profile: Profile) -> Bool {
-        guard let t = hotspot else { return false }
-        var start = config.safety.triggerCelsius - 15
+    /// Degrees until the nearest threshold: each curve's start against its *own* sensor (plus
+    /// the modifiers' curve offset), and the safety trigger − 15 against the hotspot. ≤ 8 ticks
+    /// fast, ≥ 15 may tick slowly. Nil without a hotspot reading. Curves whose sensor reads
+    /// nothing are skipped (that fan is with macOS anyway).
+    private func thresholdHeadroom(snapshot: SensorSnapshot, hotspot: Double?, profile: Profile,
+                                   effect: ModifierEffect) -> Double? {
+        guard let t = hotspot else { return nil }
+        var headroom = config.safety.triggerCelsius - 15 - t
         for i in 0..<driver.count {
-            if case .curve(let c) = overrides[i] ?? profile.mode(forFan: i) { start = min(start, c.startCelsius) }
+            guard case .curve(let c) = overrides[i] ?? profile.mode(forFan: i),
+                  let v = snapshot.value(c.source) else { continue }
+            headroom = min(headroom, c.startCelsius - (v + effect.curveOffset))
         }
-        return t >= start - 8
+        return headroom
     }
 
     /// While a fan is waiting for manual mode, retry every 100 ms (the unlock takes ~8 s).
@@ -451,12 +549,12 @@ final class Daemon {
     // MARK: Requests
 
     func handle(_ request: ThermalRequest) throws -> Data? {
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = MonotonicClock.now
         switch request {
         case .setProfile(let id):
             guard config.profile(id) != nil else { throw DaemonError("unknown profile '\(id)'") }
             config.activeProfile = id
-            ruleEngine.userPickedProfile(whileRuleActive: ruleResult?.profile != nil)
+            ruleEngine.userPickedProfile()
             ConfigStore.save(config)
             Log.info("profile → \(id)")
         case .setFanOverride(let fan, let mode):
@@ -481,12 +579,14 @@ final class Daemon {
             return try ThermalJSON.encoder(pretty: true).encode(config)
         case .setUserContext(let user):
             system.setUser(user)
-        case .putConfig(let new):
-            guard !new.profiles.isEmpty, new.profile(new.activeProfile) != nil else {
-                throw DaemonError("config must contain its active profile")
-            }
+        case .runSelfTest:
+            try startSelfTest(automatic: false)
+        case .putConfig(let sent):
+            let new: ThermalConfig
+            do { new = try sent.validated() } catch { throw DaemonError("config rejected: \(error)") }
+            if new != sent { Log.notice("config: out-of-range values were clamped") }
             config = new
-            controlPlan = sensors.plan(for: config.sensorNeed)
+            controlPlan = sensors.plan(for: config.sensorNeed(overrides: Array(overrides.values)))
             ConfigStore.save(config)
             Log.info("config replaced (\(new.profiles.count) profiles, \(new.modifiers.count) modifiers)")
         }
@@ -498,11 +598,11 @@ final class Daemon {
 
     /// - Parameter detail: include every sensor (a full read, cached for 2 s). Without it the
     ///   status costs only a few fan reads on top of the last tick.
-    func statusData(detail: Bool) -> Data? {
+    func statusData(detail: Bool, includeSuggestions: Bool) -> Data? {
         guard let l = last else { return nil }
         var snapshot = l.snapshot
         if detail {
-            let now = Date().timeIntervalSinceReferenceDate
+            let now = MonotonicClock.now
             if let c = detailCache, now - c.time < 2 { snapshot = c.snapshot } else {
                 snapshot = sensorHold.apply(sensors.read(sensors.fullPlan), now: now)
                 detailCache = (now, snapshot)
@@ -511,6 +611,10 @@ final class Daemon {
         var st = makeStatus(snapshot: snapshot, profile: l.profile, entries: l.entries, hotspot: l.hotspot,
                             emergency: l.emergency, now: l.now, includeSensors: detail)
         st.hotspotSmoothed = l.display?.celsius
+        if includeSuggestions {
+            let open = config.openSuggestions(detector.learner.suggestions)
+            st.suggestions = open.isEmpty ? nil : open
+        }
         st.hotspotSource = l.display.map { SensorCatalog.groupNames[$0.group] ?? $0.group }
         st.hotspotTrend = l.trend
         st.hotspotRate = l.rate
@@ -576,7 +680,7 @@ final class Daemon {
         if driver.isUnlocking { reason += " · taking control…" }
         if let note = transitionNote { reason += " · \(note)" }
 
-        var status = ThermalStatus(time: Date(), profileID: profile.id, profileName: profile.name, modifiers: mods,
+        var status = ThermalStatus(time: MonotonicClock.date, profileID: profile.id, profileName: profile.name, modifiers: mods,
                                    overrides: overrides, emergency: emergency, reason: reason, fans: fans,
                                    hotspot: hotspot, groups: snapshot.groupStats,
                                    sensors: includeSensors ? snapshot.readings : [])
@@ -584,8 +688,11 @@ final class Daemon {
         status.matchingRules = ruleResult?.matching
         status.profileRule = ruleResult?.profileRule?.name
         let ctx = system.context
-        let fresh = RuleEngine.userContextFresh(ctx, now: Date())
+        let fresh = RuleEngine.userContextFresh(ctx, now: MonotonicClock.date)
         status.conflicts = currentConflicts()
+        status.profilePinned = ruleResult?.pinned == true ? true : nil
+        status.selfTest = selfTestReport
+
         status.conditionHolds = Dictionary(config.effectiveRules.map { r in
             (r.id, r.conditions.map { AutomationRule.holds($0, in: ctx, userContextFresh: fresh) })
         }, uniquingKeysWith: { a, _ in a })
@@ -605,4 +712,82 @@ final class Daemon {
 struct DaemonError: Error, CustomStringConvertible {
     let description: String
     init(_ d: String) { description = d }
+}
+
+// MARK: - Self-check
+
+extension Daemon {
+    func startSelfTest(automatic: Bool) throws {
+        if selfTest != nil { throw DaemonError("a self-check is already running") }
+        if suspended { throw DaemonError("the Mac is going to sleep") }
+        if last?.emergency == true { throw DaemonError("emergency cooling is active; try again when it has cooled down") }
+        if let t = last?.hotspot, t >= config.safety.triggerCelsius - 15 {
+            throw DaemonError(String(format: "too hot right now (%.0f °C); try again when it has cooled down", t))
+        }
+        var report = SelfTestReport(started: Date(), os: SelfTestStore.currentOS, automatic: automatic)
+        // Static checks.
+        let limits = driver.limits.enumerated().map { "fan \($0.offset): \(Int($0.element.min))–\(Int($0.element.max)) rpm" }
+        report.steps.append(.init("Fans", ok: driver.count > 0, "\(driver.count) fan(s); " + limits.joined(separator: ", ")))
+        report.steps.append(.init("Unlock key (Ftst)", ok: driver.hasFtst,
+                                  driver.hasFtst ? "present" : "missing: this macOS may hand fans over differently"))
+        let cpu = last?.snapshot.value(SensorSource(["group:cpu"]))
+        let gpu = last?.snapshot.value(SensorSource(["group:gpu"]))
+        report.steps.append(.init("Temperature sensors", ok: cpu != nil,
+                                  "CPU " + (cpu.map { String(format: "%.0f °C", $0) } ?? "unreadable")
+                                  + ", GPU " + (gpu.map { String(format: "%.0f °C", $0) } ?? "unreadable (may be powered down)")))
+        selfTestReport = report
+        selfTest = SelfTestRun()
+        Log.notice("self-check started (\(automatic ? "automatic, new macOS" : "requested"))")
+        reschedule(Daemon.activeInterval, immediately: true)
+    }
+
+    /// Commands for this tick, or nil when the run has just finished.
+    func selfTestStep(now: Double) -> [FanCommand]? {
+        guard var run = selfTest else { return nil }
+        let readings = (0..<driver.count).map { driver.read($0) }
+        let o = SelfTestRun.Observation(
+            now: now, rpm: readings.map(\.actual),
+            minRPM: driver.limits.map(\.min), maxRPM: driver.limits.map(\.max),
+            manual: readings.map { $0.mode == 1 }, ftstSet: driver.ftstSet, unlockBlocked: driver.unlockBlocked)
+        let commands = run.step(o)
+        selfTest = run
+        if commands == nil { finishSelfTest() }
+        return commands
+    }
+
+    func abortSelfTest(_ why: String) {
+        guard var run = selfTest else { return }
+        run.abort(why)
+        selfTest = run
+        finishSelfTest()
+    }
+
+    private func finishSelfTest() {
+        guard let run = selfTest, var report = selfTestReport else { selfTest = nil; return }
+        selfTest = nil
+        report.steps += run.steps
+        report.finished = Date()
+        selfTestReport = report
+        SelfTestStore.save(report)
+        if report.passed == true {
+            Log.notice("self-check passed")
+        } else {
+            Log.error("self-check FAILED: " + (report.firstFailure.map { "\($0.name): \($0.detail)" } ?? "?"))
+        }
+        // Normal control resumes from a clean state.
+        for i in controllers.indices { controllers[i].reset(); fallbackControllers[i].reset() }
+        lastPushed = nil
+    }
+
+    func scheduleAutomaticSelfTest(after seconds: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.startSelfTest(automatic: true)
+            } catch {
+                Log.info("automatic self-check postponed: \(error)")
+                self.scheduleAutomaticSelfTest(after: 600)
+            }
+        }
+    }
 }

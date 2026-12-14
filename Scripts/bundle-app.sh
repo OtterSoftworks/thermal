@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ID=local.thermal.app
+ID=nl.ottersoftware.thermal
 VERSION=0.2.0
 APP=dist/Thermal.app
 
@@ -29,10 +29,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>NSHumanReadableCopyright</key><string>Personal build. Fan control for Apple Silicon Macs.</string>
+    <key>NSHumanReadableCopyright</key><string>© OtterSoftware. GPL-3.0. Fan control for Apple Silicon Macs.</string>
     <key>CFBundleURLTypes</key>
     <array><dict>
-        <key>CFBundleURLName</key><string>local.thermal.app</string>
+        <key>CFBundleURLName</key><string>$ID</string>
         <key>CFBundleURLSchemes</key><array><string>thermal</string></array>
     </dict></array>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

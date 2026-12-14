@@ -22,7 +22,12 @@ struct MainWindow: View {
     // `@State` is a SwiftUI macro on this SDK and its plugin ships only with Xcode, so state is
     // declared as a plain `State` stored property (SwiftUI discovers it the same way).
     private var page: Page { model.page }
-    private var pageBinding: Binding<Page?> { Binding(get: { model.page }, set: { if let p = $0 { model.page = p } }) }
+    private var pageBinding: Binding<Page?> {
+        Binding(get: { model.page }, set: { p in
+            guard let p, p != model.page else { return }
+            model.navigate { model.page = p }
+        })
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -49,6 +54,10 @@ struct MainWindow: View {
             .navigationTitle(page.title)
         }
         .searchable(text: searchBinding, placement: .sidebar, prompt: "Search everything")
+        .overlay(alignment: .bottom) {
+            ActionErrorBanner().frame(maxWidth: 560).padding(12)
+        }
+        .modifier(DiscardChangesAlert())
         .frame(minWidth: 760, minHeight: 520)
         .background(WindowVisibilityObserver { model.windowVisible = $0 })
         .onDisappear { model.windowVisible = false }
@@ -151,6 +160,7 @@ struct OverviewPage: View {
                     }
 
                     ConflictBanner()
+                    SelfCheckBanner()
                     ActiveModifiersCard()
 
                     GroupBox("Temperatures") {
@@ -613,6 +623,9 @@ struct SettingsPage: View {
                 if let st = model.status, let hot = st.hotspot {
                     LabeledContent("Safety", value: "All fans to max at \(model.temp(model.config?.safety.triggerCelsius ?? 100)) (hotspot now \(model.temp(hot)))")
                 }
+            }
+            Section("Self-check") {
+                SelfCheckView()
             }
         }
         .formStyle(.grouped)

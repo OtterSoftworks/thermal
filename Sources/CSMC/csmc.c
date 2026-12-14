@@ -206,11 +206,54 @@ int csmc_hid_temperatures(CSMCHIDTemp *out, int max) {
 #include <libproc.h>
 #include <sys/proc_info.h>
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 
-// Cache of parent and name by pid, validated by the process start time.
+// Cache of parent, name and (for interpreters) argument summary by pid, validated by the
+// process start time. Rechecked every 16th sighting, since exec keeps pid and start time.
 #define CSMC_PID_CACHE 4096
-typedef struct { int32_t pid; uint64_t start; int32_t ppid; char name[33]; } CSMCProcInfo;
+typedef struct { int32_t pid; uint64_t start; int32_t ppid; uint32_t seen; char name[33]; char args[96]; } CSMCProcInfo;
 static CSMCProcInfo g_proc_cache[CSMC_PID_CACHE];
+
+static int csmc_is_interpreter(const char *n) {
+    static const char *list[] = {"node", "java", "python", "python3", "ruby", "perl", "bash", "sh", "zsh", "dash", "bun", "deno", NULL};
+    for (int i = 0; list[i]; i++) if (strcmp(n, list[i]) == 0) return 1;
+    return strncmp(n, "python3.", 8) == 0;
+}
+
+/// Basenames of argv[1...] that are not flags, joined by spaces (KERN_PROCARGS2).
+static void csmc_args_summary(pid_t pid, char *out, size_t outSize) {
+    out[0] = 0;
+    static char buf[16384];
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t size = sizeof(buf);
+    if (sysctl(mib, 3, buf, &size, NULL, 0) != 0 || size < sizeof(int)) return;
+    int argc;
+    memcpy(&argc, buf, sizeof(int));
+    // Every scan below is bounded by `end`: the kernel's buffer may be truncated, leaving the
+    // last string without a terminating zero (other processes' arguments are untrusted input).
+    const char *p = buf + sizeof(int), *end = buf + size;
+    const char *z = memchr(p, 0, (size_t)(end - p));   // executable path
+    if (!z) return;
+    p = z;
+    while (p < end && !*p) p++;                         // padding
+    size_t used = 0;
+    for (int i = 0; i < argc && p < end; i++) {
+        const char *arg = p;
+        const char *argEnd = memchr(arg, 0, (size_t)(end - arg));
+        if (!argEnd) break;                             // unterminated: stop
+        p = argEnd + 1;
+        if (i == 0 || argEnd == arg || arg[0] == '-') continue; // argv[0], empty, flags
+        const char *base = arg;
+        for (const char *q = argEnd; q > arg; q--) if (q[-1] == '/') { base = q; break; }
+        size_t len = (size_t)(argEnd - base);
+        if (len > 64) len = 64;
+        if (len == 0 || used + len + 2 > outSize) break;
+        if (used) out[used++] = ' ';
+        memcpy(out + used, base, len);
+        used += len;
+        out[used] = 0;
+    }
+}
 
 int csmc_processes(CSMCProc *out, int max) {
     static mach_timebase_info_data_t tb;
@@ -226,13 +269,20 @@ int csmc_processes(CSMCProc *out, int max) {
         if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ru) != 0) continue;
         uint64_t start = ru.ri_proc_start_abstime;
         CSMCProcInfo *c = &g_proc_cache[(uint32_t)pid % CSMC_PID_CACHE];
-        if (c->pid != pid || c->start != start) {
+        if (c->pid != pid || c->start != start || (++c->seen & 15) == 0) {
             struct proc_bsdinfo bsd;
             if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd)) continue;
-            c->pid = pid;
-            c->start = start;
+            int fresh = c->pid != pid || c->start != start;
+            char name[33];
+            strlcpy(name, bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm, sizeof(name));
+            if (fresh || strcmp(name, c->name) != 0) {
+                c->pid = pid;
+                c->start = start;
+                memcpy(c->name, name, sizeof(name));
+                if (csmc_is_interpreter(name)) csmc_args_summary(pid, c->args, sizeof(c->args));
+                else c->args[0] = 0;
+            }
             c->ppid = (int32_t)bsd.pbi_ppid;
-            strlcpy(c->name, bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm, sizeof(c->name));
         }
         CSMCProc *p = &out[count++];
         p->pid = pid;
@@ -240,7 +290,9 @@ int csmc_processes(CSMCProc *out, int max) {
         p->start_usec = start;
         // ri_user_time / ri_system_time are Mach absolute time units on Apple Silicon.
         p->cpu_ns = (ru.ri_user_time + ru.ri_system_time) * tb.numer / tb.denom;
+        p->child_ns = (ru.ri_child_user_time + ru.ri_child_system_time) * tb.numer / tb.denom;
         memcpy(p->name, c->name, sizeof(p->name));
+        memcpy(p->args, c->args, sizeof(p->args));
     }
     return count;
 }
@@ -256,4 +308,86 @@ void csmc_cpu_ticks(uint64_t *busy, uint64_t *total) {
     uint64_t ni = info.cpu_ticks[CPU_STATE_NICE], id = info.cpu_ticks[CPU_STATE_IDLE];
     *busy = u + s + ni;
     *total = u + s + ni + id;
+}
+
+// MARK: - Crash guard
+
+#include <signal.h>
+
+static io_connect_t g_guard_conn;
+static uint32_t g_guard_keys[16], g_guard_sizes[16];
+static volatile sig_atomic_t g_guard_count;
+
+static void csmc_crash_handler(int sig) {
+    // Only an IOKit call per key: no allocation, no locks, no Swift runtime.
+    static const uint8_t zeros[32] = {0};
+    for (int i = 0; i < g_guard_count; i++) {
+        uint32_t size = g_guard_sizes[i] > 32 ? 32 : g_guard_sizes[i];
+        csmc_write(g_guard_conn, g_guard_keys[i], zeros, size);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void csmc_crash_guard_install(io_connect_t conn, const uint32_t *keys, const uint32_t *sizes, int n) {
+    if (n > 16) n = 16;
+    g_guard_count = 0;
+    g_guard_conn = conn;
+    for (int i = 0; i < n; i++) { g_guard_keys[i] = keys[i]; g_guard_sizes[i] = sizes[i]; }
+    g_guard_count = n;
+
+    static int installed = 0;
+    if (installed) return;
+    installed = 1;
+    static uint8_t altstack[64 * 1024];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = csmc_crash_handler;
+    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
+    for (int i = 0; i < 6; i++) sigaction(sigs[i], &sa, NULL);
+}
+
+// MARK: - Stress load (fanctl bench)
+
+#include <pthread.h>
+#include <stdatomic.h>
+
+static atomic_bool g_stress_run;
+static atomic_uint_fast64_t g_stress_rounds;
+static pthread_t g_stress_threads[256];
+static int g_stress_count;
+
+static void *csmc_stress_worker(void *arg) {
+    (void)arg;
+    double x = 1.0001, y = 0.9999;
+    while (atomic_load_explicit(&g_stress_run, memory_order_relaxed)) {
+        for (int i = 0; i < 200000; i++) { x = x * y + 0.000001; y = y * 0.9999999 + x * 0.0000001; }
+        atomic_fetch_add_explicit(&g_stress_rounds, 1, memory_order_relaxed);
+    }
+    // Keep the result alive so the loop isn't optimised away.
+    volatile double sink = x + y;
+    (void)sink;
+    return NULL;
+}
+
+void csmc_stress_start(int threads) {
+    if (g_stress_count) return;
+    if (threads > 256) threads = 256;
+    atomic_store(&g_stress_rounds, 0);
+    atomic_store(&g_stress_run, true);
+    for (int i = 0; i < threads; i++) {
+        if (pthread_create(&g_stress_threads[i], NULL, csmc_stress_worker, NULL) == 0) g_stress_count++;
+    }
+}
+
+uint64_t csmc_stress_rounds(void) { return atomic_load(&g_stress_rounds); }
+
+void csmc_stress_stop(void) {
+    atomic_store(&g_stress_run, false);
+    for (int i = 0; i < g_stress_count; i++) pthread_join(g_stress_threads[i], NULL);
+    g_stress_count = 0;
 }

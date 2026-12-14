@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LABEL=local.thermal.daemon
+LABEL=nl.ottersoftware.thermal.daemon
 BIN=/Library/PrivilegedHelperTools/$LABEL
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 LOGDIR=/Library/Logs/Thermal
@@ -20,7 +20,7 @@ echo "==> Building (release)"
 swift build -c release --product thermald
 swift build -c release --product fanctl
 codesign --force --sign - --identifier "$LABEL" .build/release/thermald
-codesign --force --sign - --identifier local.thermal.fanctl .build/release/fanctl
+codesign --force --sign - --identifier nl.ottersoftware.thermal.fanctl .build/release/fanctl
 
 echo "==> Installing (sudo)"
 sudo /bin/bash -euo pipefail -c "

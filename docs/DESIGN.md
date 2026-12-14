@@ -1,6 +1,6 @@
 # Fan control app: design (draft v0.1)
 
-Name: **Thermal**. Daemon `thermald` (launchd label and XPC service `local.thermal.daemon`), CLI `fanctl`.
+Name: **Thermal**. Daemon `thermald` (launchd label and XPC service `nl.ottersoftware.thermal.daemon`), CLI `fanctl`.
 
 ## 1. Goals
 

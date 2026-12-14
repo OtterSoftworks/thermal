@@ -27,7 +27,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "fanctl",
-            dependencies: ["SMCKit", "ThermalCore"],
+            dependencies: ["CSMC", "SMCKit", "ThermalCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         // Menu bar app (bundled into Thermal.app by Scripts/bundle-app.sh).

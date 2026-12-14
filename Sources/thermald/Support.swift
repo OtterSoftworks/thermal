@@ -8,7 +8,7 @@ import os
 // MARK: - Logging (unified log + stdout, which launchd redirects to /Library/Logs/Thermal)
 
 enum Log {
-    private static let logger = Logger(subsystem: "local.thermal", category: "daemon")
+    private static let logger = Logger(subsystem: "nl.ottersoftware.thermal", category: "daemon")
     private static let stamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -83,9 +83,10 @@ enum ConfigStore {
             return .default
         }
         do {
-            var config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
-            if config.migrate() {
-                Log.info("config: migrated to version \(config.version)")
+            let decoded = try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
+            let config = try decoded.validated() // migrates, clamps; throws if unusable
+            if config != decoded {
+                Log.info("config: migrated or corrected (version \(config.version))")
                 save(config)
             }
             return config
@@ -114,6 +115,49 @@ enum ConfigStore {
 
 /// Fan pins and hand-switched modifiers, kept across daemon restarts (reinstall, crash) but not
 /// across a reboot, so a forgotten pin does not follow into a new session.
+/// The last self-check, kept so a macOS update (new version or build) triggers a new one.
+enum SelfTestStore {
+    static let url = URL(fileURLWithPath: "/Library/Application Support/Thermal/selftest.json")
+    static var currentOS: String { ProcessInfo.processInfo.operatingSystemVersionString }
+
+    static func load() -> SelfTestReport? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? ThermalJSON.decoder().decode(SelfTestReport.self, from: data)
+    }
+
+    static func save(_ report: SelfTestReport) {
+        do { try ThermalJSON.encoder(pretty: true).encode(report).write(to: url, options: .atomic) }
+        catch { Log.error("self-check: saving the report failed: \(error)") }
+    }
+}
+
+/// Counts starts that were not preceded by a clean shutdown. If the daemon keeps crashing
+/// (say, a restored pin triggers a bug), saved manual state is not restored: otherwise the
+/// crash would repeat on every launchd restart.
+enum CrashLoopGuard {
+    static let url = URL(fileURLWithPath: "/Library/Application Support/Thermal/running.json")
+    private struct Record: Codable { var bootTime: Double; var crashes: Int; var startedAt: Double }
+
+    /// Call at start. Returns true when the recent crashes look like a loop (3 in 5 minutes).
+    static func recordStart() -> Bool {
+        let boot = ManualState.currentBootTime()
+        let now = Date().timeIntervalSinceReferenceDate
+        var crashes = 0
+        if let data = try? Data(contentsOf: url), let r = try? JSONDecoder().decode(Record.self, from: data),
+           r.bootTime == boot, now - r.startedAt < 300 {
+            crashes = r.crashes + 1 // the file is still there: the last run didn't shut down cleanly
+        }
+        if let data = try? JSONEncoder().encode(Record(bootTime: boot, crashes: crashes, startedAt: now)) {
+            try? data.write(to: url, options: .atomic)
+        }
+        if crashes > 0 { Log.info("previous run ended without a clean shutdown (\(crashes) in a row)") }
+        return crashes >= 3
+    }
+
+    /// Clean shutdown, or running stably for a while.
+    static func clear() { try? FileManager.default.removeItem(at: url) }
+}
+
 struct ManualState: Codable {
     var bootTime: Double
     var overrides: [Int: FanMode]

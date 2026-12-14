@@ -2,11 +2,13 @@
 # Stops thermald (it hands the fans back to macOS on exit) and removes it, fanctl and Thermal.app.
 # --purge also removes the config in /Library/Application Support/Thermal.
 set -euo pipefail
-LABEL=local.thermal.daemon
+LABEL=nl.ottersoftware.thermal.daemon
 pkill -x Thermal 2>/dev/null || true
 rm -rf /Applications/Thermal.app
 sudo /bin/bash -euo pipefail -c "
     launchctl bootout system/$LABEL 2>/dev/null || true
+    # The daemon hands the fans back on SIGTERM; make sure, even if it was killed or not running.
+    if [[ -x /usr/local/bin/fanctl ]]; then /usr/local/bin/fanctl diag auto >/dev/null 2>&1 || true; fi
     rm -f /Library/PrivilegedHelperTools/$LABEL /Library/LaunchDaemons/$LABEL.plist /usr/local/bin/fanctl
     if [[ '${1:-}' == --purge ]]; then rm -rf '/Library/Application Support/Thermal' /Library/Logs/Thermal; fi
 "

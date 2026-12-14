@@ -25,6 +25,20 @@ CSMCStatus csmc_read(io_connect_t conn, uint32_t key, const CSMCKeyInfo *info, u
 CSMCStatus csmc_write(io_connect_t conn, uint32_t key, const uint8_t *bytes, uint32_t size);
 CSMCStatus csmc_key_at_index(io_connect_t conn, uint32_t index, uint32_t *key);
 
+/// CPU load for `fanctl bench`: `threads` workers run a fixed floating-point kernel and count
+/// completed rounds (C11 atomics). Throughput (rounds/s) falls when the chip throttles.
+void csmc_stress_start(int threads);
+/// Rounds completed so far by all workers.
+uint64_t csmc_stress_rounds(void);
+void csmc_stress_stop(void);
+
+/// Crash guard: on SIGSEGV, SIGBUS, SIGILL, SIGTRAP (Swift traps), SIGABRT or SIGFPE, writes
+/// zeros to each key in order (`sizes[i]` bytes; e.g. every fan's mode key, then Ftst) so macOS
+/// gets the fans back, then re-raises the signal with the default action (crash report, exit).
+/// Uses an alternate signal stack, so a stack overflow is covered too. Up to 16 keys; calling
+/// again replaces the list.
+void csmc_crash_guard_install(io_connect_t conn, const uint32_t *keys, const uint32_t *sizes, int n);
+
 /// Reads `n` keys of type 'flt ' (4-byte little-endian float) in one go, without any
 /// allocation. `values[i]` is NAN when a read fails.
 void csmc_read_flt_batch(io_connect_t conn, const uint32_t *keys, int n, double *values);
@@ -52,7 +66,10 @@ typedef struct {
     int32_t ppid;
     uint64_t start_usec;   ///< start time (opaque, Mach absolute time), to tell reused pids apart
     uint64_t cpu_ns;       ///< user + system CPU time so far, nanoseconds
+    uint64_t child_ns;     ///< CPU time of its exited (reaped) children, nanoseconds
     char name[33];         ///< process name (2 × MAXCOMLEN + 1)
+    char args[96];         ///< interpreters only (node, java, python, shells…): basenames of the
+                           ///< non-flag arguments, space-separated, e.g. "tsc -p" → "tsc"; else ""
 } CSMCProc;
 
 /// Fills up to `max` entries with every process the caller may inspect (root: all) and returns

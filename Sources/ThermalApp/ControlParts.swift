@@ -111,6 +111,7 @@ struct NowDrivingStrip: View {
 
     private func origin(_ st: ThermalStatus) -> String {
         if let rule = st.profileRule { return "rule: \(rule)" }
+        if st.profilePinned == true { return "picked by you · overrides rules" }
         return "picked by you"
     }
 }
@@ -191,6 +192,10 @@ struct ModifierDetail: View {
     private var d: Binding<Modifier> { draftState.projectedValue }
 
     var body: some View {
+        content.tracksUnsavedEdit(key: "m:" + stored.id, name: draft.name, dirty: draft != stored)
+    }
+
+    @ViewBuilder private var content: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -433,6 +438,10 @@ struct RuleDetail: View {
     private var builtIn: AutomationRule? { BuiltIn.rules.first { $0.id == stored.id } }
 
     var body: some View {
+        content.tracksUnsavedEdit(key: "r:" + stored.id, name: draft.name, dirty: draft != stored)
+    }
+
+    @ViewBuilder private var content: some View {
         let c = model.config
         let matching = model.status?.matchingRules?.contains(stored.id) == true
         let holds = model.status?.conditionHolds?[stored.id]
@@ -788,11 +797,11 @@ struct WorkloadRow: View {
     private func save(_ on: Bool) {
         let id = rule.id
         Task {
-            try? await model.updateConfig { c in
+            do { try await model.updateConfig { c in
                 var rules = c.effectiveWorkloads
                 if let i = rules.firstIndex(where: { $0.id == id }) { rules[i].enabled = on }
                 c.workloads = rules
-            }
+            } } catch { model.report(error) }
         }
     }
 }
@@ -823,11 +832,11 @@ struct RuleRow: View {
     private func save(_ on: Bool) {
         let id = rule.id
         Task {
-            try? await model.updateConfig { c in
+            do { try await model.updateConfig { c in
                 var rules = c.effectiveRules
                 if let i = rules.firstIndex(where: { $0.id == id }) { rules[i].enabled = on }
                 c.rules = rules
-            }
+            } } catch { model.report(error) }
         }
     }
 }
@@ -841,6 +850,10 @@ struct ManualTrigger: View {
         let entry = model.status?.modifiers.first { $0.id == modifier.id }
         HStack {
             Text("By hand")
+            if model.isModifierAuto(modifier.id) {
+                Text("(it is on automatically now; it stays on while its trigger lasts)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let entry {
                 StatusBadge(text: model.phaseText(entry))
                 if let why = entry.because { Text(why).font(.caption).foregroundStyle(Color.accentColor).lineLimit(1) }
@@ -929,6 +942,93 @@ struct ActiveModifiersCard: View {
             } label: {
                 Label("Modifiers", systemImage: "square.stack.3d.up")
             }
+        }
+    }
+}
+
+// MARK: - Unsaved edits
+
+private struct TracksUnsavedEdit: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let key: String, name: String, dirty: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: dirty, initial: true) { _, d in model.setUnsaved(key: key, name: name, dirty: d) }
+            .onChange(of: name) { _, n in if dirty { model.setUnsaved(key: key, name: n, dirty: true) } }
+            .onDisappear { model.setUnsaved(key: key, name: name, dirty: false) }
+    }
+}
+
+extension View {
+    /// Tells the model while this editor has unsaved changes, so leaving it asks first.
+    func tracksUnsavedEdit(key: String, name: String, dirty: Bool) -> some View {
+        modifier(TracksUnsavedEdit(key: key, name: name, dirty: dirty))
+    }
+}
+
+/// "Discard unsaved changes?" for navigation started while an editor is dirty.
+struct DiscardChangesAlert: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content.alert("Discard unsaved changes to “\(model.unsavedEdit?.name ?? "this item")”?",
+                      isPresented: Binding(get: { model.pendingNavigation != nil },
+                                           set: { if !$0 { model.resolvePendingNavigation(discard: false) } })) {
+            Button("Discard", role: .destructive) { model.resolvePendingNavigation(discard: true) }
+            Button("Keep Editing", role: .cancel) { model.resolvePendingNavigation(discard: false) }
+        } message: { Text("Your changes haven't been saved.") }
+    }
+}
+
+// MARK: - Learn mode
+
+/// A busy process no workload rule knows: add it as a workload for a modifier, or dismiss it.
+struct SuggestionDetail: View {
+    @Environment(AppModel.self) private var model
+    let suggestion: WorkloadSuggestion
+    /// Selects another item afterwards ("m:<modifier>" after adding, nil after dismissing).
+    let select: (String?) -> Void
+    private let modifierState = State(wrappedValue: BuiltIn.build.id)
+
+    var body: some View {
+        let s = suggestion
+        let mods = (model.config?.modifiers ?? []).filter { $0.id != BuiltIn.boost.id && $0.raisesSpeed }
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(s.name, systemImage: "lightbulb").font(.title2.bold())
+                    Text("Worked hard for \(formatDuration(s.heavySeconds)) in total (peak \(Int(s.peakCPU)) % CPU), but no workload rule knows it. "
+                         + "Add it so a modifier switches on while it runs, cooling early instead of waiting for the heat.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Last busy \(Date(timeIntervalSinceReferenceDate: s.lastSeen), format: .relative(presentation: .named)).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Add as a workload") {
+                Picker("Switches on", selection: modifierState.projectedValue) {
+                    ForEach(mods) { m in Text(m.name).tag(m.id) }
+                }
+                Text("It joins the rule “Learned: \(model.config?.modifier(modifierState.wrappedValue)?.name ?? modifierState.wrappedValue)” (\(Int(WorkloadLearner.heavyCPU)) % CPU for 5 s); edit it under Modifiers.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Dismiss") { update { $0.dismissSuggestion(s.name) }; select(nil) }
+                    Button("Add") {
+                        let mod = modifierState.wrappedValue
+                        update { $0.addLearnedWorkload(s.name, modifier: mod) }
+                        select("m:" + mod)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func update(_ change: @escaping (inout ThermalConfig) -> Void) {
+        Task {
+            do { try await model.updateConfig(change) } catch { model.report(error) }
         }
     }
 }

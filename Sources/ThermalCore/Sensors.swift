@@ -199,6 +199,13 @@ extension ThermalConfig {
         need.add(.hotspot) // fallback curve
         return need
     }
+
+    /// `sensorNeed` plus the sources of pinned (override) curves.
+    public func sensorNeed(overrides: [FanMode]) -> SensorNeed {
+        var need = sensorNeed
+        for case .curve(let c) in overrides { need.add(c.source) }
+        return need
+    }
 }
 
 /// Keeps a temperature on screen for sensors that are powered down.

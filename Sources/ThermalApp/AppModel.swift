@@ -121,6 +121,8 @@ final class AppModel {
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastDetail = Date.distantPast
     @ObservationIgnored private var lastHistory = Date.distantPast
+    @ObservationIgnored private var lastConfigFetch = Date.distantPast
+    @ObservationIgnored private var failedPolls = 0
 
     var labelStyle: LabelStyle {
         get { access(keyPath: \.labelStyleRaw); return LabelStyle(rawValue: labelStyleRaw) ?? .temperature }
@@ -144,7 +146,16 @@ final class AppModel {
             }
         }
         restartLoop()
-        contextObserver = ContextObserver { [weak self] context in
+        contextObserver = ContextObserver(watchesApps: { [weak self] in
+            (self?.config?.effectiveRules ?? []).contains { r in
+                r.enabled && r.conditions.contains { c in
+                    switch c {
+                    case .appRunning, .appFrontmost: return true
+                    default: return false
+                    }
+                }
+            }
+        }) { [weak self] context in
             guard let self else { return }
             Task { try? await self.client.perform(.setUserContext(context)) }
         }
@@ -218,7 +229,10 @@ final class AppModel {
             s.autoModifiers = summary?.autoModifiers
             summary = s
             error = nil
-            if config == nil { config = try? await client.config() }
+            if config == nil || (windowVisible && Date().timeIntervalSince(lastConfigFetch) >= 10) {
+                lastConfigFetch = Date()
+                if let fresh = try? await client.config(), fresh != config { config = fresh } // fanctl edits show up
+            }
             if windowVisible, overviewVisible, Date().timeIntervalSince(lastHistory) >= historyRange.refresh - 0.3 {
                 lastHistory = Date()
                 if let h = try? await client.history(seconds: historyRange.rawValue, maxPoints: 240) {
@@ -230,14 +244,21 @@ final class AppModel {
                     historySummary = h.summary
                 }
             }
-            if sensorsVisible, Date().timeIntervalSince(lastDetail) >= 2 {
-                detail = try await client.status(detail: true)
+            failedPolls = 0
+            if sensorsVisible, Date().timeIntervalSince(lastDetail) >= 2,
+               let d = try? await client.status(detail: true) { // a failed detail read keeps the page
+                detail = d
                 lastDetail = Date()
             }
         } catch {
-            status = nil
-            summary = nil
+            // One failed poll (daemon busy or restarting) keeps the last status, so open pages and
+            // unsaved edits survive; only a lasting failure shows "unavailable".
+            failedPolls += 1
             self.error = error.localizedDescription
+            if failedPolls >= 3 {
+                status = nil
+                summary = nil
+            }
         }
         updateLabel()
     }
@@ -290,12 +311,57 @@ final class AppModel {
                 if reloadConfig { config = try? await client.config() }
                 await refresh()
             } catch {
-                self.error = error.localizedDescription
+                report(error)
             }
         }
     }
 
+    /// The last failed action (e.g. "not authorized", unknown profile), shown as a banner for a
+    /// while. Separate from `error`, which is about the connection and is cleared by every poll.
+    private(set) var actionError: String?
+    @ObservationIgnored private var actionErrorClear: Task<Void, Never>?
+
+    func report(_ error: Error) { report(message: (error as? DaemonError)?.message ?? error.localizedDescription) }
+
+    func report(message: String) {
+        actionError = message
+        actionErrorClear?.cancel()
+        actionErrorClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            self?.actionError = nil
+        }
+    }
+
+    func dismissActionError() { actionError = nil }
+
+    // MARK: Unsaved edits
+
+    /// The editor with unsaved changes (its selection key and the item's name), if any.
+    private(set) var unsavedEdit: (key: String, name: String)?
+    /// Navigation waiting for "Discard changes?" to be answered.
+    private(set) var pendingNavigation: (() -> Void)?
+
+    func setUnsaved(key: String, name: String, dirty: Bool) {
+        if dirty { unsavedEdit = (key, name) } else if unsavedEdit?.key == key { unsavedEdit = nil }
+    }
+
+    /// Runs `go` (a selection or page change) at once, or after the user agrees to discard
+    /// the open editor's unsaved changes.
+    func navigate(_ go: @escaping () -> Void) {
+        if unsavedEdit == nil { go() } else { pendingNavigation = go }
+    }
+
+    func resolvePendingNavigation(discard: Bool) {
+        let go = pendingNavigation
+        pendingNavigation = nil
+        guard discard else { return }
+        unsavedEdit = nil
+        go?()
+    }
+
     func setProfile(_ id: String) { send(.setProfile(id: id), reloadConfig: true) }
+    func runSelfTest() { send(.runSelfTest) }
     func boost(seconds: Double?) { send(.boost(seconds: seconds)) }
     func setModifier(_ id: String, on: Bool, seconds: Double? = nil) { send(.setModifier(id: id, on: on, seconds: seconds)) }
     /// Pins one fan, or both while they are locked together.
@@ -338,15 +404,17 @@ final class AppModel {
     func clearOverrides() { send(.clearOverrides) }
 
     /// Replaces the daemon's config (profiles, modifiers, safety). Throws the daemon's message.
-    func saveConfig(_ new: ThermalConfig) async throws {
+    private func saveConfig(_ new: ThermalConfig) async throws {
         try await client.perform(.putConfig(new))
         config = try await client.config()
+        contextObserver?.resend() // rules may now watch (or stop watching) apps
         await refresh()
     }
 
-    /// Applies `change` to the current config and saves it.
+    /// Applies `change` to the daemon's *current* config and saves it. Fetching first means
+    /// edits made meanwhile with fanctl (or another window) are kept, not overwritten.
     func updateConfig(_ change: (inout ThermalConfig) -> Void) async throws {
-        guard var c = config else { throw DaemonError(message: "Not connected to the daemon") }
+        var c = try await client.config()
         change(&c)
         try await saveConfig(c)
     }
@@ -372,8 +440,18 @@ final class AppModel {
         }
     }
 
+    /// Switched on by hand (what the menu check mark and the switch control). A modifier that
+    /// detection or a rule holds on is shown as "auto" instead: switching it off by hand would
+    /// do nothing while its trigger lasts.
     func isModifierOn(_ id: String) -> Bool {
-        status?.modifiers.contains { $0.id == id && $0.phase == "active" } ?? false
+        guard let m = status?.modifiers.first(where: { $0.id == id && $0.phase == "active" }) else { return false }
+        return m.triggers.map { $0.contains("manual") } ?? true
+    }
+
+    /// On because of detection or a rule (not by hand).
+    func isModifierAuto(_ id: String) -> Bool {
+        guard let m = status?.modifiers.first(where: { $0.id == id && $0.phase == "active" }) else { return false }
+        return m.triggers?.contains { $0 != "manual" } ?? false
     }
 
     var boostRemaining: Double? {
@@ -396,7 +474,7 @@ final class AppModel {
             do {
                 if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             } catch {
-                self.error = "Launch at login: \(error.localizedDescription)"
+                report(message: "Launch at login: \(error.localizedDescription)")
             }
         }
     }

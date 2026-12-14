@@ -26,7 +26,7 @@ final class FanDriver {
     let count: Int
     let limits: [FanLimits]
     private let modeKeys: [String]
-    private let hasFtst: Bool
+    let hasFtst: Bool
 
     /// Fans currently in manual mode under our control.
     private(set) var held: Set<Int> = []
@@ -36,6 +36,10 @@ final class FanDriver {
     /// Whether we may have left Ftst set. Tracked in memory so the idle path costs no SMC reads;
     /// `releaseAll` (run at startup) establishes the real state.
     private var ftstMaybeSet = true
+    private var unlockFailures = 0
+    private var unlockBlockedUntil: Date?
+    /// True while manual mode is being left alone after repeated unlock failures.
+    var unlockBlocked: Bool { unlockBlockedUntil.map { MonotonicClock.date < $0 } ?? false }
 
     init() throws {
         let smc = try SMC()
@@ -45,8 +49,17 @@ final class FanDriver {
         limits = (0..<count).map { i in
             FanLimits(min: (try? smc.readDouble("F\(i)Mn")) ?? 0, max: (try? smc.readDouble("F\(i)Mx")) ?? 0)
         }
+        // Without sane limits every target would be wrong (a 0 minimum gives 1 rpm targets, which
+        // stop and lock a manual fan). Fail so launchd retries rather than run blind.
+        guard count > 0 else { throw DriverError("no fans reported (FNum unreadable or 0)") }
+        for (i, l) in limits.enumerated() where !(l.min >= 300 && l.max > l.min + 500) {
+            throw DriverError("fan \(i) limits unreadable or implausible (min \(l.min), max \(l.max))")
+        }
         modeKeys = (0..<count).map { smc.exists("F\($0)md") ? "F\($0)md" : "F\($0)Md" }
         hasFtst = smc.exists("Ftst")
+        // A crash (Swift trap, segfault) must not leave the fans on our last target until
+        // launchd restarts us: hand them back to macOS from the signal handler.
+        smc.installCrashGuard(zeroing: modeKeys + (hasFtst ? ["Ftst"] : []))
     }
 
     struct Reading {
@@ -75,7 +88,7 @@ final class FanDriver {
     /// True when our fan targets were overwritten 3+ times in the last 2 minutes: another fan
     /// tool is writing to the SMC at the same time.
     var overwrittenRecently: Bool {
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = MonotonicClock.now
         return overwrites.filter { now - $0 < 120 }.count >= 3
     }
 
@@ -93,6 +106,9 @@ final class FanDriver {
             }
             return false
         }
+
+        // Backing off after repeated unlock failures: macOS keeps the fans, no retries.
+        if unlockBlocked { return false }
 
         // Fans that should go back to macOS while others stay manual.
         for i in held.subtracting(wanted) { releaseFan(i) }
@@ -119,7 +135,7 @@ final class FanDriver {
                 continue // unchanged, and nobody overwrote it
             }
             if let last = lastWritten[i], let current, abs(current - last) >= 1 {
-                let now = Date().timeIntervalSinceReferenceDate
+                let now = MonotonicClock.now
                 overwrites = overwrites.filter { now - $0 < 120 } + [now]
                 if overwrites.count == 3 { Log.notice("fan \(i): target overwritten by another program (\(Int(current)) instead of \(Int(last)))") }
             }
@@ -136,8 +152,12 @@ final class FanDriver {
     /// Tries to put fan `i` into manual mode. Returns true once it is held.
     private func acquire(_ i: Int) -> Bool {
         let key = modeKeys[i]
+        if let until = unlockBlockedUntil, MonotonicClock.date < until { return false }
         if (try? smc.write(key, value: 1)) != nil, (try? smc.readDouble(key)) == 1 {
-            let waited = unlockStartedAt.map { String(format: " (%.1f s after unlock)", Date().timeIntervalSince($0)) } ?? ""
+            // Never leave a manual fan on a stale target (a Tg of 0 from the last release locks it).
+            try? smc.write("F\(i)Tg", value: limits[i].min)
+            unlockFailures = 0
+            let waited = unlockStartedAt.map { String(format: " (%.1f s after unlock)", MonotonicClock.date.timeIntervalSince($0)) } ?? ""
             Log.info("fan \(i) under manual control\(waited)")
             held.insert(i)
             lastWritten[i] = nil
@@ -148,7 +168,7 @@ final class FanDriver {
         // Write Ftst once per unlock attempt. Its read-back lags the write, so re-checking
         // it would rewrite Ftst for every fan and retry, restarting thermalmonitord's handover.
         if unlockStartedAt == nil {
-            unlockStartedAt = Date()
+            unlockStartedAt = MonotonicClock.date
             if !ftstSet {
                 do {
                     ftstMaybeSet = true
@@ -160,10 +180,20 @@ final class FanDriver {
                 }
             }
         }
-        if let started = unlockStartedAt, Date().timeIntervalSince(started) > 30 {
-            Log.error("unlock: fan \(i) still refused manual mode after 30 s; resetting Ftst and retrying")
-            try? smc.write("Ftst", value: 0)
+        if let started = unlockStartedAt, MonotonicClock.date.timeIntervalSince(started) > 30 {
+            unlockFailures += 1
             unlockStartedAt = nil
+            if unlockFailures >= 2 {
+                // Something keeps refusing manual mode (macOS change, another tool): give the
+                // fans back to macOS and stop toggling Ftst for a while.
+                Log.error("unlock: fan \(i) refused manual mode twice; leaving fans to macOS for 3 min")
+                unlockBlockedUntil = MonotonicClock.date.addingTimeInterval(180)
+                unlockFailures = 0
+                releaseAll(reason: "unlock keeps failing")
+            } else {
+                Log.error("unlock: fan \(i) still refused manual mode after 30 s; resetting Ftst and retrying")
+                try? smc.write("Ftst", value: 0)
+            }
         }
         return false
     }
@@ -171,8 +201,13 @@ final class FanDriver {
     /// - Parameter final: true when Ftst is cleared right after (full release). Only then is
     ///   `Tg=0` written; while other fans stay held, a zero target could lock the fan.
     private func releaseFan(_ i: Int, final: Bool = false) {
-        do { try smc.write(modeKeys[i], value: 0) } catch { Log.error("fan \(i): release mode failed: \(error)") }
-        if final {
+        var modeReleased = true
+        do { try smc.write(modeKeys[i], value: 0) } catch {
+            modeReleased = false
+            Log.error("fan \(i): release mode failed: \(error)")
+        }
+        // Tg=0 on a fan still in manual mode stops and locks it: only after Md=0 succeeded.
+        if final && modeReleased {
             do { try smc.write("F\(i)Tg", value: 0) } catch { Log.error("fan \(i): reset target failed: \(error)") }
         }
         held.remove(i)
@@ -186,11 +221,21 @@ final class FanDriver {
         for i in 0..<count where held.contains(i) || read(i).mode == 1 {
             releaseFan(i, final: true)
         }
-        if ftstSet {
-            do { try smc.write("Ftst", value: 0) } catch { Log.error("clearing Ftst failed: \(error)") }
+        // Always clear Ftst (its read-back lags and can fail); retry on later ticks until it sticks.
+        var cleared = true
+        if hasFtst {
+            do { try smc.write("Ftst", value: 0) } catch {
+                cleared = false
+                Log.error("clearing Ftst failed: \(error)")
+            }
         }
         held.removeAll()
         unlockStartedAt = nil
-        ftstMaybeSet = false
+        ftstMaybeSet = !cleared
     }
+}
+
+struct DriverError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
 }

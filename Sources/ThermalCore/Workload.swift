@@ -48,14 +48,22 @@ public struct ProcessSample: Sendable {
     public var start: UInt64
     /// Accumulated CPU time in nanoseconds.
     public var cpuNanos: UInt64
+    /// CPU time of its exited children (the kernel adds a child's time when it is reaped).
+    public var childNanos: UInt64
     public var name: String
+    /// Interpreters only (node, java, python, shells): basenames of the non-flag arguments,
+    /// lowercased, so `node …/tsc` can match "tsc". Empty for everything else.
+    public var args: [String]
 
-    public init(pid: Int32, ppid: Int32, start: UInt64, cpuNanos: UInt64, name: String) {
+    public init(pid: Int32, ppid: Int32, start: UInt64, cpuNanos: UInt64, childNanos: UInt64 = 0,
+                name: String, args: [String] = []) {
         self.pid = pid
         self.ppid = ppid
         self.start = start
         self.cpuNanos = cpuNanos
+        self.childNanos = childNanos
         self.name = name
+        self.args = args
     }
 }
 
@@ -80,7 +88,7 @@ public struct WorkloadMatch: Codable, Hashable, Sendable {
 /// Turns periodic process samples into active workloads. Pure: the daemon feeds it samples
 /// from `csmc_processes`, tests feed it synthetic ones.
 public struct WorkloadDetector: Sendable {
-    private struct Prev: Sendable { var start: UInt64; var cpu: UInt64 }
+    private struct Prev: Sendable { var start: UInt64; var cpu: UInt64; var child: UInt64; var ppid: Int32 }
     private struct RuleState: Sendable {
         var trueSince: Double?
         var falseSince: Double?
@@ -116,27 +124,54 @@ public struct WorkloadDetector: Sendable {
     /// The kernel keeps 32 characters of a process name (2 × MAXCOMLEN); compare on that.
     static func key(_ name: String) -> String { String(name.lowercased().prefix(32)) }
 
+    /// By name, or for interpreters by an argument: exactly ("tsc", "mlx_lm.server") or as the
+    /// start of a versioned file name ("gradle-launcher-8.5.jar" for "gradle").
+    static func matches(_ s: ProcessSample, _ names: Set<String>) -> Bool {
+        if names.contains(key(s.name)) { return true }
+        for a in s.args {
+            if names.contains(a) { return true }
+            for n in names where n.count >= 3 && (a.hasPrefix(n + "-") || a.hasPrefix(n + ".")) { return true }
+        }
+        return false
+    }
+
+    /// Learn mode: busy processes no rule knows.
+    public var learner = WorkloadLearner()
+
     /// Modifier IDs that detected workloads want on right now.
     public var activeModifiers: Set<String> { Set(matches.values.filter(\.active).map(\.modifier)) }
 
     /// Processes this detector never counts (itself, the window server, the kernel helpers…).
-    public static let ignored: Set<String> = ["kernel_task", "launchd", "WindowServer", "local.thermal.daemon", "thermald"]
+    public static let ignored: Set<String> = ["kernel_task", "launchd", "WindowServer", "nl.ottersoftware.thermal.daemon", "thermald"]
 
     public mutating func update(_ samples: [ProcessSample], rules: [WorkloadRule], now: Double) {
         let dt = previousTime.map { now - $0 } ?? 0
         let firstScan = previousTime == nil
         previousTime = now
 
-        // Per-process CPU % since the last sample.
+        // Per-process CPU % since the last sample, including children that started and exited
+        // in between (e.g. `make -j8` running 0.3 s compilers): their time shows up in the
+        // parent's child time. Children seen alive last scan were already counted up to then,
+        // so that part is subtracted when they disappear.
         var cpu: [Int32: Double] = [:]
         var next: [Int32: Prev] = [:]
         next.reserveCapacity(samples.count)
+        let alive = Set(samples.map(\.pid))
+        var alreadyCounted: [Int32: UInt64] = [:] // parent pid → CPU of its vanished children counted before
+        if !firstScan {
+            for (pid, p) in previous where !alive.contains(pid) { alreadyCounted[p.ppid, default: 0] &+= p.cpu }
+        }
         for s in samples {
-            next[s.pid] = Prev(start: s.start, cpu: s.cpuNanos)
+            next[s.pid] = Prev(start: s.start, cpu: s.cpuNanos, child: s.childNanos, ppid: s.ppid)
             guard dt > 0, !firstScan else { continue }
-            let delta: UInt64
+            var delta: UInt64
             if let p = previous[s.pid], p.start == s.start {
                 delta = s.cpuNanos &- p.cpu
+                if s.childNanos > p.child {
+                    let reaped = s.childNanos - p.child
+                    let counted = alreadyCounted[s.pid] ?? 0
+                    if reaped > counted { delta &+= reaped - counted }
+                }
             } else {
                 delta = s.cpuNanos // started since the last scan: all its CPU is new
             }
@@ -156,7 +191,7 @@ public struct WorkloadDetector: Sendable {
             func inTree(_ pid: Int32, depth: Int = 0) -> Bool {
                 if let m = memo[pid] { return m }
                 guard let s = byPID[pid], depth < 32 else { return false }
-                let hit = names.contains(Self.key(s.name)) || (s.ppid > 1 && s.ppid != pid && inTree(s.ppid, depth: depth + 1))
+                let hit = Self.matches(s, names) || (s.ppid > 1 && s.ppid != pid && inTree(s.ppid, depth: depth + 1))
                 memo[pid] = hit
                 return hit
             }
@@ -183,6 +218,10 @@ public struct WorkloadDetector: Sendable {
             guard let s = byPID[pid], !Self.ignored.contains(s.name) else { continue }
             trees[root(pid), default: []].append(pid)
         }
+        learner.update(unclaimed: cpu.compactMap { pid, pct in
+            guard !claimed.contains(pid), let s = byPID[pid], !Self.ignored.contains(s.name) else { return nil }
+            return (s, pct)
+        }, known: Set(rules.flatMap { $0.processes.map(Self.key) }), now: now)
         let busiest = trees.max { a, b in
             a.value.reduce(0) { $0 + (cpu[$1] ?? 0) } < b.value.reduce(0) { $0 + (cpu[$1] ?? 0) }
         }
@@ -262,7 +301,7 @@ extension BuiltIn {
                      minCPUPercent: 150, modifier: "build"),
         WorkloadRule(id: "cpp", name: "C / C++ builds", processes: ["make", "gmake", "ninja", "cmake", "clang", "clang++", "cc1", "cc1plus", "ld", "ld64"],
                      minCPUPercent: 200, modifier: "build"),
-        WorkloadRule(id: "go-java", name: "Go / Java builds", processes: ["go", "compile", "gradle", "gradlew", "mvn", "javac"],
+        WorkloadRule(id: "go-java", name: "Go / Java builds", processes: ["go", "compile", "gradle", "gradlew", "mvn", "javac", "plexus-classworlds", "kotlin-compiler-embeddable"],
                      minCPUPercent: 200, sustainSeconds: 5, modifier: "build"),
         WorkloadRule(id: "js", name: "JS / TS builds", processes: ["tsc", "esbuild", "webpack", "vite", "next", "turbo", "bun", "deno"],
                      minCPUPercent: 200, sustainSeconds: 8, modifier: "build"),
@@ -297,10 +336,26 @@ public struct ScanGate: Sendable {
     /// - Parameters:
     ///   - machineCPU: whole-machine CPU in % of one core, nil if unknown (then: scan).
     ///   - tracking: a rule is active or pending; scanning must continue regardless.
+    /// Backstop: the baseline absorbs a load that stays below the threshold for ~10 minutes, so
+    /// a later small step up would never open the gate. While the machine as a whole is busy
+    /// enough for a rule to fire, scan anyway every `backstopInterval` (two ticks: the first
+    /// only records a CPU baseline).
+    public var backstopInterval = 60.0
+    private var lastBackstop = -Double.infinity
+    private var backstopTicksLeft = 0
+
     public mutating func shouldScan(machineCPU: Double?, lowestThreshold: Double, tracking: Bool, now: Double) -> Bool {
         defer { lastTime = now }
         guard let m = machineCPU else { return true }
-        let open = tracking || m >= (baseline ?? 0) + lowestThreshold * margin
+        var open = tracking || m >= (baseline ?? 0) + lowestThreshold * margin
+        if !open && backstopTicksLeft > 0 {
+            backstopTicksLeft -= 1
+            open = true
+        } else if !open && m >= lowestThreshold && now - lastBackstop >= backstopInterval {
+            lastBackstop = now
+            backstopTicksLeft = 1
+            open = true
+        }
         if !tracking {
             if let b = baseline, let t = lastTime {
                 let tau = m < b ? 30.0 : 600.0
