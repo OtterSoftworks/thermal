@@ -13,7 +13,11 @@ the heat when you're working.
 > macOS 27. Other Apple Silicon Macs should work; please report how it goes
 > (`fanctl doctor` output helps).
 
-<p align="center"><img src="docs/screenshots/overview.png" width="700" alt="Thermal's Overview: both fans with their speed and target, the active profile and modifiers, CPU and GPU temperatures with trend, and a one-hour history of temperatures and fan speeds"></p>
+<p align="center">
+  <img src="docs/screenshots/menu.png" height="560" alt="The menu bar popover: fan speeds, CPU, GPU and hot spot temperatures with trend, profile switcher, Boost and modifiers">
+  &nbsp;
+  <img src="docs/screenshots/overview.png" height="560" alt="Thermal's Overview: both fans with their speed and target, the active profile and modifiers, CPU and GPU temperatures with trend, and a one-hour history of temperatures and fan speeds">
+</p>
 
 ## Features
 
