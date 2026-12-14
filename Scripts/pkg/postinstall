@@ -1,0 +1,14 @@
+#!/bin/bash
+set -e
+LABEL=nl.ottersoftware.thermal.daemon
+install -d -m 755 /Library/Logs/Thermal
+chown root:wheel "/Library/PrivilegedHelperTools/$LABEL" "/Library/LaunchDaemons/$LABEL.plist"
+chmod 755 "/Library/PrivilegedHelperTools/$LABEL"
+chmod 644 "/Library/LaunchDaemons/$LABEL.plist"
+launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
+# Open the menu bar app for the logged-in user.
+USER_NAME=$(stat -f%Su /dev/console)
+if [[ -n $USER_NAME && $USER_NAME != root ]]; then
+    launchctl asuser "$(id -u "$USER_NAME")" sudo -u "$USER_NAME" open /Applications/Thermal.app || true
+fi
+exit 0

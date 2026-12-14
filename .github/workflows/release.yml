@@ -1,0 +1,97 @@
+name: Release
+
+# Push a tag matching VERSION (e.g. v0.3.0) to build Thermal-<version>.pkg and publish a
+# GitHub release. With the signing secrets below set, the package is signed with Developer ID
+# and notarized; without them it is published unsigned (users confirm it in System Settings).
+#
+# Secrets (all optional, but signing needs all of them):
+#   MACOS_CERTIFICATES_P12       base64 of a .p12 with "Developer ID Application" and
+#                                "Developer ID Installer" identities (with private keys)
+#   MACOS_CERTIFICATES_PASSWORD  password of that .p12
+#   NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8 (base64 of the .p8)
+#                                App Store Connect API key for notarytool
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATES_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # CFBundleVersion counts commits
+
+      - name: Check tag matches VERSION
+        run: |
+          [[ "${GITHUB_REF_NAME#v}" == "$(cat VERSION)" ]] || { echo "tag $GITHUB_REF_NAME does not match VERSION $(cat VERSION)"; exit 1; }
+
+      - name: Test
+        run: swift test
+
+      - name: Import signing certificates
+        if: env.HAS_SIGNING == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+        run: |
+          KEYCHAIN=$RUNNER_TEMP/signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certs.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign -T /usr/bin/pkgbuild
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/certs.p12"
+          APP_ID=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')
+          INST_ID=$(security find-identity -v "$KEYCHAIN" | grep -o '"Developer ID Installer: [^"]*"' | head -1 | tr -d '"')
+          [[ -n $APP_ID && -n $INST_ID ]] || { echo "Developer ID Application/Installer identities not found in the .p12"; exit 1; }
+          echo "SIGN_IDENTITY=$APP_ID" >> "$GITHUB_ENV"
+          echo "INSTALLER_IDENTITY=$INST_ID" >> "$GITHUB_ENV"
+
+      - name: Build package
+        run: Scripts/make-pkg.sh
+
+      - name: Notarize and staple
+        if: env.HAS_SIGNING == 'true'
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          PKG=dist/Thermal-$(cat VERSION).pkg
+          xcrun notarytool submit "$PKG" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple "$PKG"
+          rm "$RUNNER_TEMP/notary.p8"
+          shasum -a 256 "$PKG" > "$PKG.sha256"
+
+      - name: Release notes
+        run: |
+          VERSION=$(cat VERSION)
+          # The CHANGELOG section for this version, up to the next "## ".
+          awk -v v="## $VERSION" 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          if [[ $HAS_SIGNING != true ]]; then
+            cat >> notes.md <<'NOTE'
+
+          > **Unsigned build.** macOS will refuse to open the installer at first: open
+          > System Settings › Privacy & Security and click "Open Anyway", or build from source
+          > (`Scripts/install.sh`). Verify the download with the `.sha256` file.
+          NOTE
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(cat VERSION)
+          gh release create "$GITHUB_REF_NAME" "dist/Thermal-$VERSION.pkg" "dist/Thermal-$VERSION.pkg.sha256" \
+            --title "Thermal $VERSION" --notes-file notes.md

@@ -1,11 +1,14 @@
 #!/bin/bash
-# Builds the menu bar app and assembles dist/Thermal.app (ad-hoc signed). No sudo needed.
+# Builds the menu bar app and assembles dist/Thermal.app. No sudo needed.
 # Usage: Scripts/bundle-app.sh [--install]   (--install copies it to /Applications and launches it)
+# Signing: ad-hoc by default; set SIGN_IDENTITY="Developer ID Application: …" for a release
+# signature (hardened runtime + timestamp, as notarization requires).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ID=nl.ottersoftware.thermal
-VERSION=0.2.0
+VERSION=$(cat VERSION)
+SIGN_IDENTITY=${SIGN_IDENTITY:--}
 APP=dist/Thermal.app
 
 swift build -c release --product Thermal
@@ -40,7 +43,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - --identifier "$ID" "$APP"
+if [[ $SIGN_IDENTITY == - ]]; then
+    codesign --force --sign - --identifier "$ID" "$APP"
+else
+    codesign --force --sign "$SIGN_IDENTITY" --identifier "$ID" --options runtime --timestamp "$APP"
+fi
 echo "Built $APP"
 
 if [[ ${1:-} == --install ]]; then

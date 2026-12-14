@@ -1,14 +1,17 @@
-# Fan control app: design (draft v0.1)
+# Thermal: design notes
+
+These notes were written while building Thermal: goals, measurements on real hardware, and the
+decisions behind the code. Where they and the code disagree, the code wins.
 
 Name: **Thermal**. Daemon `thermald` (launchd label and XPC service `nl.ottersoftware.thermal.daemon`), CLI `fanctl`.
 
 ## 1. Goals
 
-- Replaces Macs Fan Control, with every feature free: unlimited profiles, sensor-based curves, and automation.
+- A free, open-source fan controller with every feature included: unlimited profiles, sensor-based curves, and automation.
 - Smarter control: smoothing, hysteresis and ramp limits, so fans don't "hunt" up and down.
 - Safe by default: it never runs fans below Apple's own automatic speed unless you allow that, and on any failure it hands control back to macOS.
 - Native and light: Swift and SwiftUI, a menu bar app first, under 1% CPU.
-- Scriptable: a CLI, Shortcuts (App Intents) and a hotkey to switch profiles.
+- Scriptable: a CLI, `thermal://` links for Shortcuts and launchers, and global hotkeys.
 
 Non-goals for v1: Intel Macs, Windows/Boot Camp, GPU vendor tools, cloud sync.
 
@@ -102,24 +105,24 @@ MFC's "CPU Core Average" / "GPU Cluster Average" are the mean of each group. We 
 
 ```
 ┌──────────────────────┐   XPC (Mach service)  ┌───────────────────────────┐
-│ Thermal.app (user)     │ ◄───────────────────► │ thermald (root LaunchDaemon) │
-│  SwiftUI MenuBarExtra│  state stream, cmds    │  SMC read/write            │
-│  + main window       │                        │  Control loop (1 Hz)       │
+│ Thermal.app (user)   │ ◄───────────────────► │ thermald (root LaunchDaemon) │
+│  AppKit status item  │  state stream, cmds    │  SMC read/write            │
+│  + SwiftUI window    │                        │  Control loop (1–3 s)      │
 └──────────────────────┘                        │  Profile + rule engine     │
 ┌──────────────────────┐                        │  Safety / watchdog         │
 │ fanctl (CLI)         │ ◄────── XPC ─────────► │  Config store (JSON)       │
 └──────────────────────┘                        └───────────────────────────┘
-          shared: SMCKit (IOKit AppleSMC), SensorKit (HID temps), Model (Codable)
+          shared: SMCKit (IOKit AppleSMC + HID temps), ThermalCore (model, control logic)
 ```
 
 **Why the control loop runs in the daemon:** fans keep following the curve when the UI is closed, after logout, and at the login window. The UI only shows state and edits the config.
 
 ### Modules (one SwiftPM package)
-- `SMCKit`: opens `AppleSMC`, reads and writes keys, decodes types (flt, fpe2, sp78, ui8/16/32, flag), enumerates keys.
-- `Sensors`: SMC and HID temperature sources, CPU/GPU power, and a per-chip name catalog.
-- `FanCore`: the domain model (Fan, Sensor, Curve, Profile, Rule) and the pure control algorithm, unit-tested without hardware.
+- `CSMC`: C shim for the AppleSMC user client, HID temperature events, the process sampler, the crash guard and the `fanctl bench` load.
+- `SMCKit`: opens `AppleSMC`, reads and writes keys, decodes types (flt, fpe2, sp78, ui8/16/32, flag), enumerates keys; sensor and process readers.
+- `ThermalCore`: the domain model (sensors, curves, profiles, modifiers, rules, workloads) and all control logic (controller, modifier stacking, rule engine, workload detection and learn mode, history, self-check, config validation), pure and unit-tested without hardware.
 - `thermald`: the daemon, which runs the loop, applies safety rules, serves XPC and persists config to `/Library/Application Support/Thermal/config.json`.
-- `Draft`: the SwiftUI app.
+- `ThermalApp`: the menu bar app (`Thermal.app`).
 - `fanctl`: the CLI.
 
 ## 4. Control model (the "smarter" part)
@@ -227,7 +230,7 @@ Several workloads often run at once (Docker + a Rust build + an Xcode build), so
   - `boost`: min 100 %, timed.
   - `build`: min 25 %, ramps 8 °C earlier, cools down until below 60 °C, for 20–120 s.
   - `call`: cap 30 %.
-- Phase 4 adds the triggers (process detection and so on). Until then, modifiers are switched by hand: `fanctl mod build on|off`, so a script can wrap a build.
+- Modifiers are switched on by workload detection, by automation rules, or by hand (`fanctl mod build on|off`, so a script can wrap a build). A modifier that only caps the fans (`call`) ends at once; one that raises them cools down first.
 
 Implemented and unit-tested in `ThermalCore` (`Modifier.swift`, `Controller.swift`).
 
@@ -237,7 +240,7 @@ Implemented and unit-tested in `ThermalCore` (`Modifier.swift`, `Controller.swif
 - **Debounce**: a trigger must stay true for T s to activate and false for T₂ s to deactivate.
 - **Rule resolution**: base rules pick one profile (highest priority wins). Workload rules switch modifiers, which stack (§5.3a).
 - **"Why?" transparency**: the menu bar always says, for example, *Build because cargo (rustc ×10, 870% CPU) · cool-down 32 s*.
-- **Learn mode** (later): logs which heavy processes ran unrecognized and suggests "Add `zig` as a build workload?".
+- **Learn mode**: busy processes (≥ 150 % CPU for a minute in total) that no rule knows are suggested as workloads ("Add `zig` as a build workload?"), in the Control page and `fanctl learn`. Interpreters are named by their script only when it looks like a plain tool name, and suggestions are shown to administrators only.
 
 ### 5.5 Example workflow configuration
 1. `Call` (priority 100): camera or mic in use → Silent, cap 2500 RPM.
@@ -254,11 +257,13 @@ Implemented and unit-tested in `ThermalCore` (`Modifier.swift`, `Controller.swif
 - Emergency override: if any CPU or GPU sensor (the single hottest, never an average) reads at least the threshold (default 100 °C), fans go to max until it is below the release temperature (default 90 °C). Both are in `config.safety`.
 - On sleep/wake, the daemon re-applies its state after wake, because the SMC resets.
 - Conflict detection: it warns if another fan controller (e.g. Macs Fan Control) has the SMC open or keeps overwriting targets.
-- XPC: anyone may read status; changes require root or an admin account (personal ad-hoc build; no code-signing check).
+- XPC: anyone may read status; changes require root or an admin account. Unsigned builds don't check the client's code signature. Push subscriptions are limited per user.
+- Crash guard: a C signal handler (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE, on its own stack) writes every fan's mode key and `Ftst` back to 0 before the process dies.
+- Self-check (`fanctl doctor`, and automatically after each macOS update): unlock, spin every fan to 50 %, hand back, and confirm macOS has the fans again. The app warns if it fails.
 - **Verified 2026-12-10, crash recovery (`kill -9` while both fans were pinned at 40 %):**
   - The SMC does **not** reset fans when the daemon's connection dies; both were still `Md=1`.
   - launchd restarted the daemon within seconds (ThrottleInterval 5 s). Its startup release returned both fans to macOS (mode 3, `Ftst=0`).
-  - Manual pins are in memory only, so after a crash the daemon comes back on the configured profile.
+  - Manual pins and manual modifiers are saved (`state.json`) and restored after a daemon restart within the same boot, unless the daemon crashed three times in five minutes (then it starts clean, so a pin that triggers a crash can't loop).
 - **Verified 2026-12-10, live behaviour:**
   - Balanced engages after the 5 s warm-up and holds the fans at minimum for the 60 s grace before a single clean release.
   - Boost reaches about 5760 RPM within about 10 s, unlock included.
@@ -287,7 +292,7 @@ MFC's own menu bar, for reference: an icon plus one temperature ("40°C"). Its m
 |---|---|
 | Autostart minimized at login | Launch at login (`SMAppService.mainApp`). It always starts in the menu bar. |
 | Show icon in Dock | Same toggle, switching between `.accessory` and `.regular` activation policy. |
-| Check for updates | Not needed (personal build); maybe later via GitHub releases. |
+| Check for updates | GitHub releases (no in-app updater yet). |
 | Language | English first; strings live in a String Catalog so translation is possible later. |
 | Read temperatures of NVMe/SATA drives (+ external Thunderbolt) | Internal SSD through the SMC/HID sensor, and external drives through the NVMe/SMART IOKit user client. Both are toggles. |
 | eGPU temperatures | N/A on Apple Silicon. |
@@ -298,21 +303,21 @@ MFC's own menu bar, for reference: an icon plus one temperature ("40°C"). Its m
 
 
 **Extras**
-- App Intents ("Set fan profile", "Boost fans for N minutes") for Shortcuts and Siri.
+- `thermal://` links for Shortcuts and launchers (`boost?minutes=15`, `profile/<id>`, `modifier/<id>/on`, `open/<page>`); fan-changing links are off until allowed in Settings. (App Intents need Xcode's metadata processor, which the Command Line Tools lack.)
 - `fanctl status | fans | sensors | set <fan> auto|<rpm>|<pct> | profile <name> | boost 15m | watch`.
 - A notification when the temperature emergency override kicks in.
 
 ## 8. Build and distribution
 
 - Swift 6, SwiftUI, minimum macOS 14 (MenuBarExtra and SMAppService).
-- **No full Xcode is installed (CLI tools only)**, so the build is a SwiftPM package plus a `Scripts/bundle.sh` that assembles the `.app`, embeds the daemon and plist, and codesigns it.
-- Installing the daemon:
-  - **Chosen: personal (ad-hoc signed).** `Scripts/install-helper.sh` asks for sudo, copies `thermald` to `/Library/PrivilegedHelperTools`, and loads `/Library/LaunchDaemons/<id>.thermald.plist`. Simple and reliable.
-  - **With Apple Developer ID:** `SMAppService.daemon` registration from inside the app (approved in System Settings → Login Items), plus notarization for sharing.
+- Builds with the Command Line Tools alone (no Xcode needed): a SwiftPM package, plus `Scripts/bundle-app.sh`, which assembles and signs `Thermal.app`.
+- From source: `Scripts/install.sh` builds, then (with sudo) copies the daemon to `/Library/PrivilegedHelperTools/nl.ottersoftware.thermal.daemon`, its plist to `/Library/LaunchDaemons`, `fanctl` to `/usr/local/bin`, and the app to `/Applications`. Binaries are ad-hoc signed.
+- Releases: `Scripts/make-pkg.sh` builds `Thermal-<version>.pkg` (app, daemon, plist, `fanctl`, `thermal-uninstall`; the postinstall script loads the daemon). The GitHub release workflow builds it on a version tag; with Developer ID secrets set it signs (hardened runtime), notarizes and staples, otherwise it publishes the unsigned package.
+- Later, with a Developer ID: register the daemon with `SMAppService.daemon` from inside the app (approved in System Settings › Login Items) and verify the client's code signature on XPC connections.
 
 ## 10. Performance budget: invisible in the background
 
-Goal: Thermal should never show up in Activity Monitor. Macs Fan Control felt intrusive.
+Goal: Thermal should never show up in Activity Monitor.
 
 **Measured costs (M4 Pro, `fanctl diag bench`).** An SMC key read is a round trip to the SMC coprocessor, roughly 100–180 µs of wall time, most of it spent waiting rather than computing.
 
@@ -354,8 +359,9 @@ Goal: Thermal should never show up in Activity Monitor. Macs Fan Control felt in
 | ✅ 1 done (2026-12-10) | Polish done 2026-12-10: fans ease down (5 %/s) after boost/grace/modifiers; cooldowns read "until < 60 °C or 1m55s"; engage delay, grace and ramp-down are in `config.timing` and Settings | |
 | ✅ 2. App (2026-12-10) | Menu bar app (AppKit status item + SwiftUI popover/window), push updates from the daemon, overview with history, sensors by category, settings | Daily-usable replacement for basic MFC use |
 | ✅ 3. Curves and profiles (2026-12-10) | Curve editor (drag/add/remove points, live operating point, advanced response), per-fan or linked modes, unlimited profiles, duplicate/delete, import/export | Feature parity or better than paid MFC. Hands-on check pending |
-| 4. Automation | Rules engine, process/workload detector and library, call detection, cool-down tail, boost timer | `cargo build` switches to Build within 4 s and returns 45 s after it ends |
-| 5. Integrations | `fanctl` complete, App Intents/Shortcuts, global hotkeys, notifications | Profile switch from Shortcuts and the terminal |
-| 6. Polish | History graphs (persisted 24 h ring buffer), conflict detection, learn mode, icon | — |
+| ✅ 4. Automation | Rules engine, process/workload detector and library, call detection, cool-down tail, boost timer | `cargo build` switches to Build within 4 s and returns 45 s after it ends |
+| ✅ 5. Integrations | `fanctl` complete, `thermal://` links for Shortcuts, global hotkeys, notifications | Profile switch from Shortcuts and the terminal |
+| ✅ 6. Polish | History graphs (persisted 24 h ring buffer), conflict detection, learn mode, icon, self-check, bench | — |
+| ✅ 0.3.0 | First public release: GPL-3.0, `.pkg` installer, CI and release workflows | — |
 
 Testing note: **quit Macs Fan Control** while testing, because two controllers will fight over the SMC.

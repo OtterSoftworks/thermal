@@ -1,0 +1,5 @@
+#!/bin/bash
+# Stop a running daemon first: it hands every fan back to macOS as it exits.
+launchctl bootout system/nl.ottersoftware.thermal.daemon 2>/dev/null || true
+pkill -x Thermal 2>/dev/null || true
+exit 0
