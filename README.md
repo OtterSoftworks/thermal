@@ -13,6 +13,8 @@ the heat when you're working.
 > macOS 27. Other Apple Silicon Macs should work; please report how it goes
 > (`fanctl doctor` output helps).
 
+<p align="center"><img src="docs/screenshots/overview.png" width="700" alt="Thermal's Overview: both fans with their speed and target, the active profile and modifiers, CPU and GPU temperatures with trend, and a one-hour history of temperatures and fan speeds"></p>
+
 ## Features
 
 - **Profiles and curves:** Apple Auto, Silent, Balanced, Performance, Max, or your own. Per-fan
@@ -30,7 +32,21 @@ the heat when you're working.
   category; one Control page for profiles, modifiers and rules; search across everything.
 - **Scriptable:** `fanctl` for the terminal, `thermal://` links for Shortcuts and launchers,
   global hotkeys, optional notifications.
-- **Light:** the daemon uses about 0.2–0.3 % CPU and 6 MB of memory; the app polls only while open.
+- **Light:** the daemon uses about 0.1–0.3 % CPU and 13 MB of memory; the app polls only while open.
+
+## Screenshots
+
+| Curve editor | Modifier and workload detection |
+|---|---|
+| <img src="docs/screenshots/curve-editor.png" alt="Control page with the Performance profile's curve: drag points, the live temperature marker, what happens below the first point and which sensors the curve follows"> | <img src="docs/screenshots/modifier.png" alt="The Build modifier: the workloads that switch it on (Rust, Swift, C/C++, Go/Java, JS/TS builds) and its effect on the active curve"> |
+| Drag points; the orange marker is the live temperature. | Build switches on during builds and raises the curve. |
+
+<details>
+<summary>Sensors page</summary>
+
+<img src="docs/screenshots/sensors.png" width="700" alt="Sensors page: CPU performance core clusters and per-core sensors with averages, minimums, maximums and idle sensors marked">
+
+</details>
 
 ## Safety
 
