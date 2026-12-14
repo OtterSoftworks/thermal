@@ -17,6 +17,8 @@ Requirements: an Apple Silicon Mac, macOS 14 or later, Swift 6 (Xcode or the Com
 ```sh
 swift build                 # debug build
 Scripts/test.sh             # unit tests (also works with the Command Line Tools only)
+Scripts/lint.sh             # SwiftFormat + SwiftLint + ShellCheck + actionlint (CI runs this)
+Scripts/lint.sh --fix       # format the code and apply SwiftLint's autocorrections
 Scripts/install.sh          # build and install everything (asks for sudo)
 Scripts/bundle-app.sh --install   # rebuild and reinstall only the menu bar app
 ```

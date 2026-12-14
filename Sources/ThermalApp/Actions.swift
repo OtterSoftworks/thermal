@@ -323,7 +323,8 @@ struct HotKeySettings: View {
     private let monitor = State<Any?>(wrappedValue: nil)
 
     var body: some View {
-        let _ = tick.wrappedValue
+        // swiftlint:disable:next redundant_discardable_let
+        let _ = tick.wrappedValue // reading it makes the view redraw every tick (`_ =` isn't allowed in a ViewBuilder)
         ForEach(HotKeyAction.allCases) { action in
             let key = HotKeyCenter.shared.key(for: action)
             HStack {
@@ -379,7 +380,8 @@ struct NotificationSettings: View {
     private let tick = State(wrappedValue: 0)
 
     var body: some View {
-        let _ = tick.wrappedValue
+        // swiftlint:disable:next redundant_discardable_let
+        let _ = tick.wrappedValue // reading it makes the view redraw every tick (`_ =` isn't allowed in a ViewBuilder)
         ForEach(NotificationKind.allCases) { kind in
             Toggle(kind.title, isOn: Binding(get: { model.notifier.isOn(kind) },
                                              set: { model.notifier.set(kind, on: $0); tick.wrappedValue += 1 }))
@@ -401,7 +403,8 @@ struct ShortcutsHelp: View {
     private let tick = State(wrappedValue: 0)
 
     var body: some View {
-        let _ = tick.wrappedValue
+        // swiftlint:disable:next redundant_discardable_let
+        let _ = tick.wrappedValue // reading it makes the view redraw every tick (`_ =` isn't allowed in a ViewBuilder)
         Toggle("Allow thermal:// links to change the fans", isOn: Binding(
             get: { AppAction.linksAllowed },
             set: { AppAction.linksAllowed = $0; tick.wrappedValue += 1 }))

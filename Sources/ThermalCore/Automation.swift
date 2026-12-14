@@ -69,7 +69,7 @@ public enum Condition: Codable, Hashable, Sendable {
         case .timeWindow(let from, let to):
             if from == to { return true } // "08:00 to 08:00" = all day
             return from < to ? (c.minuteOfDay >= from && c.minuteOfDay < to)
-                              : (c.minuteOfDay >= from || c.minuteOfDay < to)
+                : (c.minuteOfDay >= from || c.minuteOfDay < to)
         }
     }
 
@@ -198,7 +198,7 @@ public struct RuleEngine: Sendable {
         for r in matching {
             switch r.action {
             case .profile:
-                if profileRule == nil || r.priority > profileRule!.priority { profileRule = r }
+                if r.priority > (profileRule?.priority ?? Int.min) { profileRule = r }
             case .modifier(let id):
                 modifiers.insert(id)
             }

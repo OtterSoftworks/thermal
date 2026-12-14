@@ -22,19 +22,16 @@ let package = Package(
         .target(name: "ThermalCore"),
         .executableTarget(
             name: "thermald",
-            dependencies: ["SMCKit", "ThermalCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["SMCKit", "ThermalCore"]
         ),
         .executableTarget(
             name: "fanctl",
-            dependencies: ["CSMC", "SMCKit", "ThermalCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["CSMC", "SMCKit", "ThermalCore"]
         ),
         // Menu bar app (bundled into Thermal.app by Scripts/bundle-app.sh).
         .executableTarget(
             name: "ThermalApp",
-            dependencies: ["ThermalCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["ThermalCore"]
         ),
         .testTarget(name: "ThermalCoreTests", dependencies: ["ThermalCore"]),
     ]

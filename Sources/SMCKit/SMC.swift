@@ -81,7 +81,7 @@ public enum SMCCodec {
         default:
             // fpXY (unsigned) / spXY (signed) fixed point, Y = fraction bits in hex, 2 bytes.
             guard type.count == 4, type.hasPrefix("fp") || type.hasPrefix("sp"),
-                  let frac = Int(String(type.last!), radix: 16), let raw = be(2) else { return nil }
+                  let last = type.last, let frac = Int(String(last), radix: 16), let raw = be(2) else { return nil }
             let scale = Double(1 << frac)
             return type.hasPrefix("sp") ? Double(Int16(bitPattern: UInt16(raw))) / scale : Double(raw) / scale
         }
@@ -98,7 +98,7 @@ public enum SMCCodec {
         case "ui16": out = be(UInt64(max(0, min(65535, value.rounded()))), 2)
         case "ui32": out = be(UInt64(max(0, value.rounded())), 4)
         default:
-            guard type.count == 4, type.hasPrefix("fp"), let frac = Int(String(type.last!), radix: 16) else { return nil }
+            guard type.count == 4, type.hasPrefix("fp"), let last = type.last, let frac = Int(String(last), radix: 16) else { return nil }
             out = be(UInt64(max(0, value * Double(1 << frac)).rounded()), 2)
         }
         guard let out, out.count == size else { return nil }
@@ -140,7 +140,8 @@ public final class SMC {
         var raw = CSMCKeyInfo(dataSize: UInt32(info.size), dataType: FourCC.encode(info.type), attributes: info.attributes)
         var buf = [UInt8](repeating: 0, count: 32)
         try buf.withUnsafeMutableBufferPointer { p in
-            try check(key, csmc_read(conn, FourCC.encode(key), &raw, p.baseAddress!))
+            guard let base = p.baseAddress else { throw SMCError.sizeMismatch(key: key, expected: 32, got: 0) }
+            try check(key, csmc_read(conn, FourCC.encode(key), &raw, base))
         }
         return SMCValue(key: key, info: info, bytes: Array(buf.prefix(info.size)))
     }

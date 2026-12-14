@@ -8,7 +8,8 @@ import ThermalCore
 // drift cancels, and compare each sensor's settled temperature. A sensor that is cooler in A
 // sits on the left fan's side; cooler in B, the right; no difference, shared.
 
-private var loadProcesses: [Process] = []
+// Single-threaded CLI: filled before the Ctrl-C handler is installed, only read afterwards.
+nonisolated(unsafe) private var loadProcesses: [Process] = []
 
 private func stopEverything() {
     for p in loadProcesses where p.isRunning { p.terminate() }
@@ -97,7 +98,8 @@ func cmdFanMap(_ args: [String]) {
         // delta > 0: hotter when the left fan was slow → this sensor is cooled by the left fan.
         var rows: [(id: String, name: String, group: String, delta: Double)] = []
         for (id, s) in sums where s.na > 2 && s.nb > 2 {
-            rows.append((id, meta[id]!.name, meta[id]!.group, s.b / Double(s.nb) - s.a / Double(s.na)))
+            guard let m = meta[id] else { continue }
+            rows.append((id, m.name, m.group, s.b / Double(s.nb) - s.a / Double(s.na)))
         }
         report(rows)
     } catch {

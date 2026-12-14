@@ -1,0 +1,3 @@
+# In tests a force unwrap that fails is just a failing test.
+disabled_rules:
+  - force_unwrapping

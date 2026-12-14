@@ -30,6 +30,7 @@ enum HistoryRange: Double, CaseIterable, Identifiable {
         case .day: "24 h"
         }
     }
+
     /// How often to refetch while visible: about once per new point.
     var refresh: Double { max(5, rawValue / 240) }
 }
@@ -106,6 +107,7 @@ final class AppModel {
             restartLoop()
         }
     }
+
     var sensorsVisible = false { didSet { if sensorsVisible != oldValue { restartLoop() } } }
 
     @ObservationIgnored @AppStorage("labelStyle") var labelStyleRaw = LabelStyle.temperature.rawValue
@@ -270,10 +272,11 @@ final class AppModel {
     private func updateLabel(force: Bool = false) {
         let sm = summary
         let symbol: String
-        if sm == nil { symbol = "fan.slash" }
-        else if sm!.emergency { symbol = "exclamationmark.triangle.fill" }
-        else if sm!.boosting { symbol = "fan.fill" }
-        else { symbol = "fan" }
+        if let sm {
+            symbol = sm.emergency ? "exclamationmark.triangle.fill" : sm.boosting ? "fan.fill" : "fan"
+        } else {
+            symbol = "fan.slash"
+        }
 
         let hot: Double? = switch labelTemperature {
         case .hottest: sm?.hotspot
@@ -401,6 +404,7 @@ final class AppModel {
             }
         }
     }
+
     func clearOverrides() { send(.clearOverrides) }
 
     /// Replaces the daemon's config (profiles, modifiers, safety). Throws the daemon's message.

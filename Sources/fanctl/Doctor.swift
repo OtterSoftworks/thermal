@@ -10,7 +10,7 @@ import ThermalCore
 func cmdDoctor(_ args: [String]) throws {
     print("Thermal doctor\n")
     func line(_ ok: Bool?, _ name: String, _ detail: String) {
-        let mark = ok == nil ? "·" : ok! ? "✓" : "✗"
+        let mark = ok.map { $0 ? "✓" : "✗" } ?? "·"
         print("  \(mark) " + name.padding(toLength: 22, withPad: " ", startingAt: 0) + detail)
     }
     line(nil, "macOS", ProcessInfo.processInfo.operatingSystemVersionString)
@@ -80,13 +80,13 @@ func cmdBench(_ args: [String]) throws {
     let config = try loadConfig()
     let original = try DaemonClient.status().profileID
     let thermalProfile = value("--profile") ?? (original == BuiltIn.apple.id ? BuiltIn.balanced.id : original)
-    guard config.profile(thermalProfile) != nil else { fail("unknown profile '\(thermalProfile)'") }
+    guard let thermalName = config.profile(thermalProfile)?.name else { fail("unknown profile '\(thermalProfile)'") }
     let threads = ProcessInfo.processInfo.activeProcessorCount
 
     print("""
     Thermal bench: \(threads) threads of CPU load for \(formatSpan(minutes * 60)), twice:
       1. Apple Auto (macOS manages the fans)
-      2. \(config.profile(thermalProfile)!.name)
+      2. \(thermalName)
     Each run starts from the same temperature. Close heavy apps; keep the Mac on power. Ctrl-C restores your profile.
 
     """)
@@ -153,7 +153,7 @@ private func runLoad(name: String, threads: Int, seconds: Double) throws -> Benc
         r.rpm.append(st.fans.map(\.actualRPM).max() ?? 0)
         if ProcessInfo.processInfo.thermalState.rawValue >= 2 { r.pressureSeconds += 5 }
         let elapsed = now.timeIntervalSince(start)
-        print(String(format: "\r  %3.0f%%  %.0f °C  %5.0f rpm  %6.1f rounds/s ", elapsed / seconds * 100,
+        print(String(format: "\r  %3.0f%%  %.0f °C  %5.0f rpm  %6.1f rounds/s ", min(100, elapsed / seconds * 100),
                      r.hotspot.last ?? 0, r.rpm.last ?? 0, r.rounds.last ?? 0), terminator: "")
         fflush(stdout)
     }
@@ -167,8 +167,9 @@ private func printBench(_ results: [BenchResult]) {
     let (a, t) = (results[0], results[1])
     func avg(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) }
     func row(_ label: String, _ x: String, _ y: String) {
-        print("  " + label.padding(toLength: 26, withPad: " ", startingAt: 0) + x.padding(toLength: 16, withPad: " ", startingAt: 0) + y)
+        print("  " + label.padding(toLength: 28, withPad: " ", startingAt: 0) + x.padding(toLength: 16, withPad: " ", startingAt: 0) + y)
     }
+    func pressure(_ s: Double) -> String { s < 1 ? "none" : s < 60 ? "\(Int(s)) s" : formatSpan(s) }
     print("\nResults\n")
     row("", a.name, t.name)
     row("Throughput, average", String(format: "%.1f /s", a.average), String(format: "%.1f /s", t.average))
@@ -176,8 +177,7 @@ private func printBench(_ results: [BenchResult]) {
     row("Hotspot, average", String(format: "%.1f °C", avg(a.hotspot)), String(format: "%.1f °C", avg(t.hotspot)))
     row("Hotspot, peak", String(format: "%.1f °C", a.hotspot.max() ?? 0), String(format: "%.1f °C", t.hotspot.max() ?? 0))
     row("Fan speed, average", String(format: "%.0f rpm", avg(a.rpm)), String(format: "%.0f rpm", avg(t.rpm)))
-    row("Thermal pressure ≥ serious", formatSpan(a.pressureSeconds).replacingOccurrences(of: "0 min", with: "none"),
-        formatSpan(t.pressureSeconds).replacingOccurrences(of: "0 min", with: "none"))
+    row("Thermal pressure ≥ serious", pressure(a.pressureSeconds), pressure(t.pressureSeconds))
     let gain = a.sustained > 0 ? (t.sustained / a.sustained - 1) * 100 : 0
     print(String(format: "\n  Sustained throughput with %@: %+.1f %% vs Apple Auto", t.name, gain))
     if abs(gain) < 2 {
@@ -214,7 +214,7 @@ func cmdLearn(_ args: [String]) throws {
         for x in s {
             let ago = Date().timeIntervalSinceReferenceDate - x.lastSeen
             print("  " + x.name.padding(toLength: 28, withPad: " ", startingAt: 0)
-                  + "busy \(formatDuration(x.heavySeconds)), peak \(Int(x.peakCPU)) % CPU, last seen \(formatDuration(ago)) ago")
+                + "busy \(formatDuration(x.heavySeconds)), peak \(Int(x.peakCPU)) % CPU, last seen \(formatDuration(ago)) ago")
         }
         print("\nAdd one:  fanctl learn add NAME [build|heavy]     Hide one:  fanctl learn dismiss NAME")
     default:

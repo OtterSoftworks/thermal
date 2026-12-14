@@ -40,7 +40,7 @@ struct ControlPage: View {
             }
         }
         .alert("Couldn't save", isPresented: Binding(get: { errorState.wrappedValue != nil },
-                                                    set: { if !$0 { errorState.wrappedValue = nil } })) {
+                                                     set: { if !$0 { errorState.wrappedValue = nil } })) {
             Button("OK") {}
         } message: { Text(errorState.wrappedValue ?? "") }
     }

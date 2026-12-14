@@ -1,0 +1,87 @@
+# SwiftLint: the linter (think clippy). Formatting is SwiftFormat's job (.swiftformat), so the
+# purely stylistic rules that overlap with it are off. Run: Scripts/lint.sh
+included:
+  - Sources
+  - Tests
+  - Package.swift
+excluded:
+  - .build
+
+disabled_rules:
+  # Formatting, handled by SwiftFormat:
+  - line_length
+  - trailing_comma
+  - statement_position
+  - vertical_whitespace
+  - switch_case_alignment
+  - opening_brace
+  - trailing_whitespace
+  - leading_whitespace
+  - trailing_newline
+  - closure_parameter_position
+  # Short names (i, t, s, x, dt) are idiomatic in the control and math code.
+  - identifier_name
+  # Lossy UTF-8 decoding is intended where it is used (printing JSON and SMC strings).
+  - optional_data_string_conversion
+  # Small fixed one-liners like `lock.lock(); defer { lock.unlock() }` read better on one line.
+  - multiple_closures_with_trailing_closure
+
+opt_in_rules:
+  # Crashes and correctness
+  - force_unwrapping
+  - implicitly_unwrapped_optional
+  - unowned_variable_capture
+  - unhandled_throwing_task
+  - discarded_notification_center_observer
+  - identical_operands
+  - yoda_condition
+  - fatal_error_message
+  - lower_acl_than_parent
+  - private_swiftui_state
+  # Clearer, cheaper idioms
+  - empty_count
+  - empty_string
+  - first_where
+  - last_where
+  - contains_over_filter_count
+  - contains_over_filter_is_empty
+  - contains_over_first_not_nil
+  - contains_over_range_nil_comparison
+  - sorted_first_last
+  - redundant_nil_coalescing
+  - reduce_into
+  - flatmap_over_map_reduce
+  - toggle_bool
+  - for_where
+  - shorthand_optional_binding
+  - redundant_type_annotation
+  - private_over_fileprivate
+  - unused_closure_parameter
+  - unused_enumerated
+  - array_init
+  - legacy_multiple
+
+# Size and complexity: warnings at a sensible size, errors just above what exists today.
+# Lower the error limits as the big functions (Daemon.tick, WorkloadDetector.update) get split.
+cyclomatic_complexity:
+  warning: 15
+  error: 40
+  ignores_case_statements: true
+function_body_length:
+  warning: 80
+  error: 150
+type_body_length:
+  warning: 400
+  error: 700
+file_length:
+  warning: 800
+  error: 1200
+  ignore_comment_only_lines: true
+function_parameter_count:
+  warning: 6
+  error: 8
+large_tuple:
+  warning: 4
+  error: 6
+nesting:
+  type_level: 2

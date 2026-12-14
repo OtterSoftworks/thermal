@@ -71,7 +71,7 @@ func printStatus(_ st: ThermalStatus) {
     if let c = st.conflicts, !c.isEmpty { print("⚠ Other fan tool active: \(c.joined(separator: ", ")) (they fight over the fans)") }
     for m in st.modifiers {
         print("  ⊕ \(m.name) — \(m.phaseText(temperature: { String(format: "%.0f °C", $0) }, duration: formatDuration))"
-              + (m.because.map { " — \($0)" } ?? ""))
+            + (m.because.map { " — \($0)" } ?? ""))
     }
     print("")
     for f in st.fans {
@@ -141,7 +141,7 @@ do {
             let fromID = rest.firstIndex(of: "--from").flatMap { rest.indices.contains($0 + 1) ? rest[$0 + 1] : nil } ?? "balanced"
             guard var p = config.profile(fromID) else { fail("unknown profile '\(fromID)'") }
             p.name = rest[1]
-            p.id = rest[1].lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }.reduce("") { $0 + String($1) }
+            p.id = rest[1].lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }.reduce(into: "") { $0.append($1) }
             guard !p.id.isEmpty, config.profile(p.id) == nil else { fail("a profile with id '\(p.id)' exists") }
             config.profiles.append(p)
             try DaemonClient.perform(.putConfig(config))

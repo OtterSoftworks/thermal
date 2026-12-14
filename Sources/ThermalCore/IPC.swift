@@ -11,14 +11,14 @@ public enum ThermalService {
 @objc public protocol ThermalDaemonXPC {
     /// `detail` adds every sensor reading (a full ~140 ms SMC pass, cached 2 s by the daemon).
     /// Menu bar style polling should leave it off.
-    func status(detail: Bool, reply: @escaping (Data?) -> Void)
-    func perform(_ request: Data, reply: @escaping (Data?, String?) -> Void)
+    func status(detail: Bool, reply: @escaping @Sendable (Data?) -> Void)
+    func perform(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void)
     /// Subscribes the calling connection to `ThermalClientXPC.summaryChanged` pushes and replies
     /// with the current summary. Pushes are sent only when the summary changes meaningfully,
     /// so an idle menu bar app costs nothing between changes.
-    func subscribe(reply: @escaping (Data?) -> Void)
+    func subscribe(reply: @escaping @Sendable (Data?) -> Void)
     /// The last `seconds` of history (≤ 24 h), downsampled to ≤ `maxPoints`: a `HistoryReply`.
-    func history(seconds: Double, maxPoints: Int, reply: @escaping (Data?) -> Void)
+    func history(seconds: Double, maxPoints: Int, reply: @escaping @Sendable (Data?) -> Void)
 }
 
 /// Exported by clients that subscribe.

@@ -20,7 +20,9 @@ do {
 
 // MARK: XPC
 
-final class ConnectionHandler: NSObject, ThermalDaemonXPC {
+/// XPC calls arrive on the connection's private queue; all daemon work hops to the main queue.
+/// Sendable: `uid` never changes and `connection` is only a weak reference read on main.
+final class ConnectionHandler: NSObject, ThermalDaemonXPC, @unchecked Sendable {
     private let uid: uid_t
     private weak var connection: NSXPCConnection?
     init(connection: NSXPCConnection) {
@@ -28,25 +30,25 @@ final class ConnectionHandler: NSObject, ThermalDaemonXPC {
         self.connection = connection
     }
 
-    func subscribe(reply: @escaping (Data?) -> Void) {
+    func subscribe(reply: @escaping @Sendable (Data?) -> Void) {
         DispatchQueue.main.async { [weak self] in
             guard let connection = self?.connection else { reply(nil); return }
             reply(daemon.addSubscriber(connection))
         }
     }
 
-    func status(detail: Bool, reply: @escaping (Data?) -> Void) {
+    func status(detail: Bool, reply: @escaping @Sendable (Data?) -> Void) {
         // Learn-mode suggestions can name other users' tools (from their command lines):
         // administrators only, like every change.
         let admin = isAdmin(uid: uid)
         DispatchQueue.main.async { reply(daemon.statusData(detail: detail, includeSuggestions: admin)) }
     }
 
-    func history(seconds: Double, maxPoints: Int, reply: @escaping (Data?) -> Void) {
+    func history(seconds: Double, maxPoints: Int, reply: @escaping @Sendable (Data?) -> Void) {
         DispatchQueue.main.async { reply(daemon.historyData(seconds: seconds, maxPoints: maxPoints)) }
     }
 
-    func perform(_ request: Data, reply: @escaping (Data?, String?) -> Void) {
+    func perform(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void) {
         let decoded: ThermalRequest
         do {
             decoded = try ThermalJSON.decoder().decode(ThermalRequest.self, from: request)
@@ -69,9 +71,9 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
         c.exportedInterface = NSXPCInterface(with: ThermalDaemonXPC.self)
         c.exportedObject = ConnectionHandler(connection: c)
         c.remoteObjectInterface = NSXPCInterface(with: ThermalClientXPC.self)
-        c.invalidationHandler = { [weak c] in
-            guard let c else { return }
-            DispatchQueue.main.async { daemon.removeSubscriber(c) }
+        let id = ObjectIdentifier(c)
+        c.invalidationHandler = {
+            DispatchQueue.main.async { daemon.removeSubscriber(id) }
         }
         c.resume()
         return true
@@ -104,4 +106,9 @@ let power = PowerObserver(onSleep: { daemon.willSleep() }, onWake: { daemon.didW
 power.start()
 
 daemon.start()
-dispatchMain()
+// Run the main run loop on the main thread, not dispatchMain(): that exits the main thread and
+// drains the main queue on a worker thread (Swift 6 then flags every @MainActor call) and never
+// services run loop sources added to the main run loop (the power source notification).
+// The port keeps run() from returning (and spinning) when no other source is attached.
+RunLoop.main.add(NSMachPort(), forMode: .default)
+RunLoop.main.run()

@@ -36,8 +36,8 @@ final class ContextObserver {
         })
         tokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                              object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.changed() }
-        })
+                MainActor.assumeIsolated { self?.changed() }
+            })
         listenToAudio()
         listenToCameras()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in

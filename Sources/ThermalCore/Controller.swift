@@ -162,29 +162,52 @@ public enum Trend: String, Codable, Sendable {
     }
 }
 
-/// Classifies a (smoothed) temperature as rising, stable or falling from its slope over a
-/// window, with hysteresis so the arrow doesn't flicker around the threshold.
+/// Classifies a (smoothed) temperature as rising, stable or falling, with hysteresis so the
+/// arrow doesn't flicker around the threshold.
+///
+/// The rate compares the average of the first and the last 10 s of a one-minute window, so it
+/// reads like "how much it changed over the last minute": a sudden 3 °C jump shows as about
+/// 3 °C/min, not as the jump divided by a few seconds. Single noisy readings barely move it.
 public struct TrendTracker: Sendable {
-    public var windowSeconds: Double = 30
-    /// Slope (°C/min) needed to call it rising/falling.
-    public var enterRate: Double = 3
-    /// Slope (°C/min) below which it counts as stable again.
-    public var exitRate: Double = 1.5
+    public var windowSeconds: Double = 60
+    /// History needed before there is a rate at all.
+    public var minimumSeconds: Double = 30
+    /// Length of the averaged stretch at each end of the window.
+    public var edgeSeconds: Double = 10
+    /// Rate (°C/min) needed to call it rising/falling.
+    public var enterRate: Double = 2
+    /// Rate (°C/min) below which it counts as stable again.
+    public var exitRate: Double = 1
 
     public private(set) var trend: Trend = .stable
-    /// Current slope in °C per minute (nil until there is enough history).
+    /// Current rate in °C per minute (nil until there is enough history).
     public private(set) var rate: Double?
     private var samples: [(t: Double, v: Double)] = []
 
     public init() {}
+
+    /// Starts over (e.g. the value now comes from another sensor group).
+    public mutating func reset() {
+        samples.removeAll()
+        rate = nil
+        trend = .stable
+    }
 
     @discardableResult
     public mutating func update(_ value: Double?, now: Double) -> Trend {
         guard let value else { return trend }
         samples.append((now, value))
         samples.removeAll { now - $0.t > windowSeconds }
-        guard let first = samples.first, now - first.t >= windowSeconds / 3 else { return trend }
-        let r = (value - first.v) / (now - first.t) * 60
+        guard let first = samples.first, now - first.t >= minimumSeconds else { return trend }
+        let edge = min(edgeSeconds, (now - first.t) / 3)
+        let head = samples.filter { $0.t <= first.t + edge }
+        let tail = samples.filter { $0.t >= now - edge }
+        func mean(_ xs: [(t: Double, v: Double)]) -> (t: Double, v: Double) {
+            (xs.map(\.t).reduce(0, +) / Double(xs.count), xs.map(\.v).reduce(0, +) / Double(xs.count))
+        }
+        let (h, t) = (mean(head), mean(tail))
+        guard t.t > h.t else { return trend }
+        let r = (t.v - h.v) / (t.t - h.t) * 60
         rate = r
         switch trend {
         case .stable:
@@ -274,9 +297,11 @@ public struct DisplayTemperatures: Sendable {
             if let cur = hottestGroup, let curValue = values[cur], top.1 < curValue + switchMargin {
                 // keep the current source
             } else {
+                // Another group's temperature: its offset from the old one is not a change.
+                if hottestGroup != nil { trend.reset() }
                 hottestGroup = top.0
             }
-            trend.update(top.1, now: now)
+            if let g = hottestGroup, let v = values[g] { trend.update(v, now: now) }
         } else {
             hottestGroup = nil
         }

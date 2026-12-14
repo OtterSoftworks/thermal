@@ -44,10 +44,10 @@ final class DaemonClient: @unchecked Sendable {
     }
 
     /// Runs one XPC call, resuming exactly once (reply or error, whichever comes first).
-    private func call<T>(_ body: @escaping (ThermalDaemonXPC, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
+    private func call<T: Sendable>(_ body: @escaping (ThermalDaemonXPC, @escaping @Sendable (Result<T, Error>) -> Void) -> Void) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             let once = Once()
-            let finish: (Result<T, Error>) -> Void = { result in
+            let finish: @Sendable (Result<T, Error>) -> Void = { result in
                 if once.claim() { continuation.resume(with: result) }
             }
             guard let proxy = makeProxy(onError: { error in

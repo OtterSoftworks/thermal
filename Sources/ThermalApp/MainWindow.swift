@@ -117,13 +117,16 @@ struct WindowVisibilityObserver: NSViewRepresentable {
             tokens.forEach(NotificationCenter.default.removeObserver)
             tokens = []
             guard let window else { onChange?(false); return }
-            let report = { [weak self, weak window] in
+            let report: @MainActor () -> Void = { [weak self, weak window] in
                 guard let window else { return }
                 self?.onChange?(window.isVisible && window.occlusionState.contains(.visible))
             }
             for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
                 tokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { note in
-                    if note.name == NSWindow.willCloseNotification { self.onChange?(false) } else { report() }
+                    let closing = note.name == NSWindow.willCloseNotification
+                    MainActor.assumeIsolated { // queue: .main
+                        if closing { self.onChange?(false) } else { report() }
+                    }
                 })
             }
             report()
@@ -170,7 +173,7 @@ struct OverviewPage: View {
                                 Text("CPU")
                                 Text("avg " + model.temp(st.displayGroups?["cpu"] ?? st.groups["cpu"]?.mean)).monospacedDigit()
                                 Text("P " + model.temp(st.displayGroups?["cpu.p"]) + " · E " + model.temp(st.displayGroups?["cpu.e"])
-                                     + " · hot spot " + model.temp(st.displayPeaks?["cpu"] ?? st.groups["cpu"]?.max))
+                                    + " · hot spot " + model.temp(st.displayPeaks?["cpu"] ?? st.groups["cpu"]?.max))
                                     .monospacedDigit().foregroundStyle(.secondary)
                             }
                             GridRow {
@@ -638,29 +641,23 @@ struct TimingEditor: View {
     private let errorState = State<String?>(wrappedValue: nil)
 
     var body: some View {
-        let t = model.config?.effectiveTiming ?? Timing()
         Group {
-            row("Take control after", value: t.engageDelaySeconds, range: 0...60, step: 1, unit: "s",
-                help: "A curve must want the fans this long first, so short spikes don't take them from macOS.") {
-                $0.engageDelaySeconds = $1
-            }
-            row("Give back to macOS after", value: t.releaseGraceSeconds, range: 0...600, step: 15, unit: "s",
-                help: "Fans idle at minimum this long once cool; the next spike then continues smoothly.") {
-                $0.releaseGraceSeconds = $1
-            }
-            row("Slow down at most", value: t.rampDownPercentPerSecond, range: 1...50, step: 1, unit: "%/s",
-                help: "How gently fans slow after a boost or a modifier ends (5 %/s: full speed to minimum in 20 s).") {
-                $0.rampDownPercentPerSecond = $1
-            }
+            row("Take control after", \.engageDelaySeconds, range: 0...60, step: 1, unit: "s",
+                help: "A curve must want the fans this long first, so short spikes don't take them from macOS.")
+            row("Give back to macOS after", \.releaseGraceSeconds, range: 0...600, step: 15, unit: "s",
+                help: "Fans idle at minimum this long once cool; the next spike then continues smoothly.")
+            row("Slow down at most", \.rampDownPercentPerSecond, range: 1...50, step: 1, unit: "%/s",
+                help: "How gently fans slow after a boost or a modifier ends (5 %/s: full speed to minimum in 20 s).")
             if let e = errorState.wrappedValue { Text(e).font(.caption).foregroundStyle(.red) }
         }
         .disabled(model.config == nil)
     }
 
-    private func row(_ title: String, value: Double, range: ClosedRange<Double>, step: Double, unit: String,
-                     help: String, set: @escaping (inout Timing, Double) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Stepper(value: Binding(get: { value }, set: { v in save { set(&$0, v) } }), in: range, step: step) {
+    private func row(_ title: String, _ setting: WritableKeyPath<Timing, Double>, range: ClosedRange<Double>,
+                     step: Double, unit: String, help: String) -> some View {
+        let value = (model.config?.effectiveTiming ?? Timing())[keyPath: setting]
+        return VStack(alignment: .leading, spacing: 2) {
+            Stepper(value: Binding(get: { value }, set: { v in save { $0[keyPath: setting] = v } }), in: range, step: step) {
                 LabeledContent(title, value: "\(Int(value)) \(unit)")
             }
             Text(help).font(.caption).foregroundStyle(.secondary)
@@ -700,7 +697,7 @@ struct FanLockBadge: View {
             }
             .buttonStyle(.plain)
             .help(locked ? "Fans locked together (one setting for both). Click to unlock and set each fan separately."
-                         : "Fans controlled independently. Click to lock them together (both use the left fan's setting).")
+                : "Fans controlled independently. Click to lock them together (both use the left fan's setting).")
             Text(locked ? "Locked" : "Independent").font(.caption2).foregroundStyle(.secondary)
             Rectangle().fill(locked ? Color.secondary.opacity(0.4) : .clear).frame(width: 2, height: 18)
         }

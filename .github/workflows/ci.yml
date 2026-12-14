@@ -22,3 +22,24 @@ jobs:
         run: swift test
       - name: Package (unsigned)
         run: Scripts/make-pkg.sh
+
+  sanitizers:
+    # Memory errors (address) and data races (thread) in the tested core.
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test with ${{ matrix.sanitizer }} sanitizer
+        run: swift test --sanitize=${{ matrix.sanitizer }}
+
+  lint:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install linters
+        run: brew install swiftformat swiftlint shellcheck actionlint
+      - name: Lint
+        run: Scripts/lint.sh

@@ -131,11 +131,11 @@ struct MenuContent: View {
                 ForEach(modifiers) { m in
                     let entry = st.modifiers.first { $0.id == m.id }
                     MenuRow(m.name + (model.isModifierAuto(m.id) ? " · auto" : "")
-                            + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : ($0.because.map { " · " + $0 } ?? "") } ?? ""),
-                            systemImage: m.maxPercent != nil ? "speaker.wave.1" : "hammer",
-                            checked: model.isModifierOn(m.id)) {
-                        model.setModifier(m.id, on: !model.isModifierOn(m.id))
-                    }
+                        + (entry.map { $0.phase == "cooling down" ? " · " + model.phaseText($0) : ($0.because.map { " · " + $0 } ?? "") } ?? ""),
+                        systemImage: m.maxPercent != nil ? "speaker.wave.1" : "hammer",
+                        checked: model.isModifierOn(m.id)) {
+                            model.setModifier(m.id, on: !model.isModifierOn(m.id))
+                        }
                 }
             }
         }
@@ -290,7 +290,7 @@ struct FanLockRow: View {
             Button(locked ? "Unlock" : "Lock together") { model.setFansLocked(!locked) }
                 .buttonStyle(.link).font(.caption)
                 .help(locked ? "Give each fan its own setting in the active profile (edit them under Profiles)"
-                             : "Both fans use the left fan's setting again")
+                    : "Both fans use the left fan's setting again")
         }
         .padding(.horizontal, 8).padding(.vertical, 2)
     }

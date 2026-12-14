@@ -80,6 +80,7 @@ for base in [16, 32, 128, 256, 512] {
         try render(size: px).representation(using: .png, properties: [:])!.write(to: iconset.appendingPathComponent(name))
     }
 }
+
 try render(size: 1024).representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("Assets/AppIcon.png"))
 let out = root.appendingPathComponent("Assets/AppIcon.icns")
 let p = Process()

@@ -103,8 +103,8 @@ public struct SelfTestRun: Sendable {
             if elapsed >= Self.spinTimeout {
                 let manual = o.manual.allSatisfy { $0 }
                 steps.append(.init("Take control", ok: false, manual
-                    ? "fans are in manual mode but did not speed up (\(o.rpm.map { String(Int($0)) }.joined(separator: ", ")) rpm)"
-                    : "fans did not enter manual mode within \(Int(Self.spinTimeout)) s"))
+                        ? "fans are in manual mode but did not speed up (\(o.rpm.map { String(Int($0)) }.joined(separator: ", ")) rpm)"
+                        : "fans did not enter manual mode within \(Int(Self.spinTimeout)) s"))
                 phase = .release(since: o.now)
                 return release
             }
@@ -119,7 +119,7 @@ public struct SelfTestRun: Sendable {
             if o.now - since >= Self.releaseTimeout {
                 steps.append(.init("Hand back to macOS", ok: false,
                                    o.ftstSet ? "Ftst is still set; run `sudo fanctl diag auto`"
-                                             : "a fan is still in manual mode; run `sudo fanctl diag auto`"))
+                                       : "a fan is still in manual mode; run `sudo fanctl diag auto`"))
                 phase = .done
                 return nil
             }

@@ -1,0 +1,34 @@
+# SwiftFormat (https://github.com/nicklockwood/SwiftFormat): the formatter, like rustfmt but
+# conservative. It keeps the existing line breaks, argument alignment and one-line bodies and
+# only fixes what the enabled rules target (indentation, spacing, blank lines, braces...).
+# Run: Scripts/lint.sh --fix
+
+--swiftversion 6.0
+--exclude .build
+--indent 4
+--ifdef no-indent
+--maxwidth none
+--elseposition same-line
+--guardelse same-line
+--ranges no-space
+--closingparen same-line
+--commas inline
+--semicolons inline
+--stripunusedargs closure-only
+
+# Keep the hand-made layout: these rules would re-wrap or re-order it.
+--wraparguments preserve
+--wrapparameters preserve
+--wrapcollections preserve
+--wrapconditions preserve
+--wrapreturntype preserve
+--disable wrapArguments,wrapMultilineStatementBraces,wrapSwitchCases,consecutiveSpaces,sortImports
+# Style choices this codebase makes differently (explicit self in closures, `return` in
+# multi-line bodies, @ViewBuilder on view properties, 86_400, short single-file `fileprivate`...).
+--disable redundantSelf,redundantReturn,redundantType,redundantNilInit,redundantParens,redundantProperty
+--disable redundantInternal,redundantEquatable,redundantViewBuilder,redundantClosure,contentBuilder
+--disable trailingCommas,andOperator,hoistPatternLet,hoistTry,hoistAwait,preferKeyPath,preferForLoop
+--disable conditionalAssignment,enumNamespaces,unusedArguments,docComments,opaqueGenericParameters
+--disable blankLinesAtStartOfScope,blankLinesAtEndOfScope,blockComments,environmentEntry
+--disable numberFormatting,repeatedGuard,extensionAccessControl,modifierOrder,consistentSwitchCaseSpacing
+--disable noForceUnwrapInTests,redundantSwiftTestingSuite

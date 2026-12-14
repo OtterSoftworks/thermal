@@ -145,6 +145,18 @@ public struct WorkloadDetector: Sendable {
     public static let ignored: Set<String> = ["kernel_task", "launchd", "WindowServer", "nl.ottersoftware.thermal.daemon", "thermald"]
 
     public mutating func update(_ samples: [ProcessSample], rules: [WorkloadRule], now: Double) {
+        let cpu = cpuPercent(samples, now: now)
+        let byPID = Dictionary(samples.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        let named = matchNamed(rules, cpu: cpu, byPID: byPID)
+        var result = named.matches
+        matchGeneric(rules, cpu: cpu, byPID: byPID, claimed: named.claimed, now: now, into: &result)
+        matches = debounce(rules, result, now: now)
+        // Forget rules that were removed or disabled.
+        states = states.filter { id, _ in rules.contains { $0.id == id && $0.enabled } }
+    }
+
+    /// Per-process CPU % since the last sample (empty on the first scan).
+    private mutating func cpuPercent(_ samples: [ProcessSample], now: Double) -> [Int32: Double] {
         let dt = previousTime.map { now - $0 } ?? 0
         let firstScan = previousTime == nil
         previousTime = now
@@ -179,8 +191,13 @@ public struct WorkloadDetector: Sendable {
             if pct > 0.5 { cpu[s.pid] = pct }
         }
         previous = next
+        return cpu
+    }
 
-        let byPID = Dictionary(samples.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+    /// Named rules: processes whose name (or an ancestor's) matches. Returns the matches and
+    /// the processes they claimed, which generic rules then skip.
+    private func matchNamed(_ rules: [WorkloadRule], cpu: [Int32: Double],
+                            byPID: [Int32: ProcessSample]) -> (matches: [String: WorkloadMatch], claimed: Set<Int32>) {
         let named = rules.filter { $0.enabled && !$0.isGeneric }
         var claimed = Set<Int32>() // processes matched by a named rule (generic rules skip them)
         var result: [String: WorkloadMatch] = [:]
@@ -202,7 +219,12 @@ public struct WorkloadDetector: Sendable {
             claimed.formUnion(pids)
             result[rule.id] = match(rule, pids: pids, cpu: cpu, byPID: byPID)
         }
+        return (result, claimed)
+    }
 
+    /// Generic rules: the busiest top-level process tree. Also feeds learn mode.
+    private mutating func matchGeneric(_ rules: [WorkloadRule], cpu: [Int32: Double], byPID: [Int32: ProcessSample],
+                                       claimed: Set<Int32>, now: Double, into result: inout [String: WorkloadMatch]) {
         // Generic: the busiest top-level process tree (its root sits directly under launchd),
         // counting only processes no named rule claimed.
         var rootMemo: [Int32: Int32] = [:]
@@ -228,7 +250,11 @@ public struct WorkloadDetector: Sendable {
         for rule in rules where rule.enabled && rule.isGeneric {
             if let busiest { result[rule.id] = match(rule, pids: busiest.value, cpu: cpu, byPID: byPID) }
         }
+    }
 
+    /// Debounce into active/inactive (sustain and release times per rule).
+    private mutating func debounce(_ rules: [WorkloadRule], _ result: [String: WorkloadMatch],
+                                   now: Double) -> [String: WorkloadMatch] {
         // Debounce into active/inactive.
         var updated: [String: WorkloadMatch] = [:]
         for rule in rules where rule.enabled {
@@ -238,13 +264,15 @@ public struct WorkloadDetector: Sendable {
             if over {
                 st.lastOver = m
                 st.falseSince = nil
-                if st.trueSince == nil { st.trueSince = now }
-                if now - st.trueSince! >= rule.sustainSeconds { st.active = true }
+                let since = st.trueSince ?? now
+                st.trueSince = since
+                if now - since >= rule.sustainSeconds { st.active = true }
             } else {
                 st.trueSince = nil
                 if st.active {
-                    if st.falseSince == nil { st.falseSince = now }
-                    if now - st.falseSince! >= rule.releaseSeconds { st.active = false; st.falseSince = nil }
+                    let since = st.falseSince ?? now
+                    st.falseSince = since
+                    if now - since >= rule.releaseSeconds { st.active = false; st.falseSince = nil }
                 }
             }
             states[rule.id] = st
@@ -262,9 +290,7 @@ public struct WorkloadDetector: Sendable {
                 updated[rule.id] = m
             }
         }
-        // Forget rules that were removed or disabled.
-        states = states.filter { id, _ in rules.contains { $0.id == id && $0.enabled } }
-        matches = updated
+        return updated
     }
 
     private func match(_ rule: WorkloadRule, pids: [Int32], cpu: [Int32: Double],

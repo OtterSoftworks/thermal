@@ -66,8 +66,8 @@ public struct SensorSnapshot: Sendable {
     private func typicalValue(_ source: SensorSource) -> Double? {
         var groups: Set<String> = []
         var perCategory: [String: [Double]] = [:]
-        for input in source.inputs {
-            if input.hasPrefix("group:") { groups.insert(String(input.dropFirst(6))) }
+        for input in source.inputs where input.hasPrefix("group:") {
+            groups.insert(String(input.dropFirst(6)))
         }
         for r in readings {
             let byGroup = SensorCatalog.groups(containing: r.group).contains { groups.contains($0) }
@@ -227,6 +227,7 @@ public struct SensorHold: Sendable {
         var lastReal: Double
         var lastUpdate: Double
     }
+
     private var state: [String: State] = [:]
 
     public init(dropSeconds: Double = 600) { self.dropSeconds = dropSeconds }

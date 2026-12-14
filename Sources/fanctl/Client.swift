@@ -5,6 +5,18 @@ struct ClientError: Error, CustomStringConvertible {
     let description: String
 }
 
+/// Holds an XPC reply. The synchronous proxy runs the reply before the call returns, but on
+/// XPC's own thread, so the value is handed over under a lock.
+private final class ReplyBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ value: T) { stored = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
 /// Synchronous XPC client for thermald.
 enum DaemonClient {
     private static func withProxy<T>(_ body: (ThermalDaemonXPC) -> T) throws -> T {
@@ -24,24 +36,25 @@ enum DaemonClient {
     }
 
     static func status(detail: Bool = false) throws -> ThermalStatus {
-        var data: Data?
-        try withProxy { $0.status(detail: detail) { data = $0 } }
-        guard let data else { throw ClientError(description: "daemon has no status yet; try again in a second") }
+        let box = ReplyBox<Data?>(nil)
+        try withProxy { $0.status(detail: detail) { box.value = $0 } }
+        guard let data = box.value else { throw ClientError(description: "daemon has no status yet; try again in a second") }
         return try ThermalJSON.decoder().decode(ThermalStatus.self, from: data)
     }
 
     static func history(seconds: Double, maxPoints: Int) throws -> HistoryReply {
-        var data: Data?
-        try withProxy { $0.history(seconds: seconds, maxPoints: maxPoints) { data = $0 } }
-        guard let data else { throw ClientError(description: "no history yet") }
+        let box = ReplyBox<Data?>(nil)
+        try withProxy { $0.history(seconds: seconds, maxPoints: maxPoints) { box.value = $0 } }
+        guard let data = box.value else { throw ClientError(description: "no history yet") }
         return try ThermalJSON.decoder().decode(HistoryReply.self, from: data)
     }
 
     @discardableResult
     static func perform(_ request: ThermalRequest) throws -> Data? {
         let payload = try ThermalJSON.encoder().encode(request)
-        var result: (Data?, String?) = (nil, nil)
-        try withProxy { $0.perform(payload) { result = ($0, $1) } }
+        let box = ReplyBox<(Data?, String?)>((nil, nil))
+        try withProxy { $0.perform(payload) { box.value = ($0, $1) } }
+        let result = box.value
         if let message = result.1 { throw ClientError(description: message) }
         return result.0
     }

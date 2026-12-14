@@ -61,7 +61,7 @@ func cmdTemps(_ smc: SMC, all: Bool) {
 func cmdKeys(_ smc: SMC, prefix: String?) {
     let keys = (try? smc.allKeys()) ?? []
     print("#KEY = \(keys.count)")
-    for k in keys where prefix == nil || k.hasPrefix(prefix!) {
+    for k in keys where prefix.map(k.hasPrefix) ?? true {
         do {
             let v = try smc.read(k)
             print("\(k)  [\(v.info.type)] \(v.info.size)B  \(fmt(v.doubleValue, 2).padding(toLength: 12, withPad: " ", startingAt: 0)) \(v.hex)")
@@ -113,7 +113,7 @@ func enterManual(_ smc: SMC, fan: Int, forceUnlock: Bool) throws -> Bool {
             print(String(format: "  %@=1 accepted on attempt %d, %.1f s after unlock", md, attempt, Date().timeIntervalSince(t0)))
             return true
         }
-        if attempt == 1 || attempt % 10 == 0 { print("  attempt \(attempt): \(err)") }
+        if attempt == 1 || attempt.isMultiple(of: 10) { print("  attempt \(attempt): \(err)") }
         lastError = err
         usleep(100_000)
     }
@@ -192,7 +192,6 @@ func cmdTest(_ smc: SMC, fan: Int, rpm: Double, seconds: Int, forceUnlock: Bool)
     }
     print("Done. Target overridden \(overrides) time(s) by another controller.")
 }
-
 
 // MARK: - Handoff experiment
 
@@ -342,7 +341,7 @@ func cmdMicroBench() {
     for (name, plan) in [("full (UI open)", reader.fullPlan), ("control (default config)", control), ("HID only", hidOnly)] {
         let m = measure(40) { _ = reader.read(plan) }
         print(name.padding(toLength: 24, withPad: " ", startingAt: 0)
-              + String(format: " %4d  %@  %7.2f ms  %7.2f ms   %6.3f %%", plan.smcKeyCount, plan.readsHID ? "yes" : "no ", m.wall / 1000, m.cpu / 1000, m.cpu / 10_000))
+            + String(format: " %4d  %@  %7.2f ms  %7.2f ms   %6.3f %%", plan.smcKeyCount, plan.readsHID ? "yes" : "no ", m.wall / 1000, m.cpu / 1000, m.cpu / 10_000))
     }
 }
 
@@ -365,7 +364,6 @@ func cmdAggregates(seconds: Int) {
         sleepInterruptibly(1)
     }
 }
-
 
 /// `fanctl diag procbench`: cost of one process scan + workload detection.
 func cmdProcBench() {

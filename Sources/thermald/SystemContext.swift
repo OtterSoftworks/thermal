@@ -7,6 +7,7 @@ import ThermalCore
 /// them: power source changes (IOPS notification), Low Power Mode and thermal pressure
 /// (ProcessInfo notifications). The lid state has no simple event, so it is read every 10 s
 /// (one registry property). `onChange` runs on the main queue.
+@MainActor
 final class SystemContext {
     private(set) var context = AutomationContext()
     var onChange: (() -> Void)?
@@ -22,17 +23,22 @@ final class SystemContext {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let src = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx else { return }
-            let me = Unmanaged<SystemContext>.fromOpaque(ctx).takeUnretainedValue()
-            me.refreshPower()
-            me.onChange?()
+            // Delivered on the main run loop (added below).
+            MainActor.assumeIsolated {
+                let me = Unmanaged<SystemContext>.fromOpaque(ctx).takeUnretainedValue()
+                me.refreshPower()
+                me.onChange?()
+            }
         }, ctx)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
             powerSource = src
         }
         for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
             tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.refreshProcessInfo()
-                self?.onChange?()
+                MainActor.assumeIsolated {
+                    self?.refreshProcessInfo()
+                    self?.onChange?()
+                }
             })
         }
     }
@@ -59,8 +65,7 @@ final class SystemContext {
         if let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
             for ps in list {
                 guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
-                      let cur = d[kIOPSCurrentCapacityKey] as? Double, let max = d[kIOPSMaxCapacityKey] as? Double, max > 0
-                else { continue }
+                      let cur = d[kIOPSCurrentCapacityKey] as? Double, let max = d[kIOPSMaxCapacityKey] as? Double, max > 0 else { continue }
                 context.batteryPercent = cur / max * 100
             }
         }
