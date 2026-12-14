@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #include <IOKit/IOKitLib.h>
 
@@ -38,6 +39,14 @@ void csmc_stress_stop(void);
 /// Uses an alternate signal stack, so a stack overflow is covered too. Up to 16 keys; calling
 /// again replaces the list.
 void csmc_crash_guard_install(io_connect_t conn, const uint32_t *keys, const uint32_t *sizes, int n);
+
+/// Watchdog: a thread that, when `csmc_watchdog_beat` hasn't been called for `timeout_seconds`
+/// (uptime, so sleep doesn't count) while not paused, zeroes the crash guard's keys (fans back
+/// to macOS) and aborts, so launchd restarts the daemon. Covers hangs, which signals don't.
+void csmc_watchdog_start(double timeout_seconds);
+void csmc_watchdog_beat(void);
+/// Pause while the daemon is suspended for sleep; unpausing counts as a beat.
+void csmc_watchdog_pause(bool paused);
 
 /// Reads `n` keys of type 'flt ' (4-byte little-endian float) in one go, without any
 /// allocation. `values[i]` is NAN when a read fails.

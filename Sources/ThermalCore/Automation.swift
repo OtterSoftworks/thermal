@@ -86,7 +86,7 @@ public enum Condition: Codable, Hashable, Sendable {
         switch self {
         case .onBattery: return "on battery"
         case .onPower: return "on power adapter"
-        case .batteryBelow(let p): return "battery below \(Int(p)) %"
+        case .batteryBelow(let p): return "battery below \(Int(p.isFinite ? min(max(p, 0), 100) : 0)) %"
         case .lowPowerMode: return "Low Power Mode on"
         case .thermalPressure(let l): return "macOS thermal pressure \(l >= 3 ? "critical" : l == 2 ? "serious" : "fair") or higher"
         case .lidClosed: return "lid closed"

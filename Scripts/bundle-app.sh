@@ -44,7 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 if [[ $SIGN_IDENTITY == - ]]; then
-    codesign --force --sign - --identifier "$ID" "$APP"
+    codesign --force --sign - --options runtime --identifier "$ID" "$APP"
 else
     codesign --force --sign "$SIGN_IDENTITY" --identifier "$ID" --options runtime --timestamp "$APP"
 fi

@@ -30,7 +30,7 @@ enum DaemonClient {
         }
         let result = body(proxy)
         if let xpcError {
-            throw ClientError(description: "thermald is not reachable (\(xpcError.localizedDescription)). Is it installed? Run Scripts/install.sh")
+            throw ClientError(description: "thermald is not reachable (\(xpcError.localizedDescription)). Is it installed? Reinstall Thermal (the .pkg or Scripts/install.sh); the log is /Library/Logs/Thermal/thermald.log")
         }
         return result
     }

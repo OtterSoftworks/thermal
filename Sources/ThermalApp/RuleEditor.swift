@@ -316,7 +316,9 @@ struct TimePicker: View {
     let set: @MainActor (Int) -> Void
 
     var body: some View {
-        Picker("", selection: Binding(get: { minute - minute % 15 }, set: set)) {
+        // A closure literal, not `set:` itself: converting the stored function to Binding's
+        // setter type crashes Swift 6.3's IR generation (CI, Xcode 26.6).
+        Picker("", selection: Binding(get: { minute - minute % 15 }, set: { set($0) })) {
             ForEach(Array(stride(from: 0, to: 24 * 60, by: 15)), id: \.self) { m in
                 Text(String(format: "%02d:%02d", m / 60, m % 60)).tag(m)
             }

@@ -34,5 +34,7 @@ let package = Package(
             dependencies: ["ThermalCore"]
         ),
         .testTarget(name: "ThermalCoreTests", dependencies: ["ThermalCore"]),
+        // The daemon's SMC-facing parts (FanDriver) against a fake SMC.
+        .testTarget(name: "ThermaldTests", dependencies: ["thermald", "SMCKit", "ThermalCore"]),
     ]
 )

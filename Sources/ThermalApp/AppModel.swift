@@ -93,6 +93,8 @@ final class AppModel {
 
     private(set) var labelSymbol = "fan.slash"
     private(set) var labelText = ""
+    /// What VoiceOver reads for the menu bar item (the label itself is terse: "52°↑ 1.8k").
+    private(set) var labelAccessibility = "Thermal"
     /// Values currently shown in the label, for display hysteresis.
     @ObservationIgnored private var shownTemp: Double?
     @ObservationIgnored private var shownRPM: Double?
@@ -111,7 +113,8 @@ final class AppModel {
     var sensorsVisible = false { didSet { if sensorsVisible != oldValue { restartLoop() } } }
 
     @ObservationIgnored @AppStorage("labelStyle") var labelStyleRaw = LabelStyle.temperature.rawValue
-    @ObservationIgnored @AppStorage("fahrenheit") var fahrenheit = false
+    /// Defaults to the region's unit (°F in the US) until the user picks one.
+    @ObservationIgnored @AppStorage("fahrenheit") var fahrenheit = Locale.current.measurementSystem == .us
     @ObservationIgnored @AppStorage("labelTemperature") var labelTemperatureRaw = LabelTemperature.hottest.rawValue
 
     var labelTemperature: LabelTemperature {
@@ -303,6 +306,12 @@ final class AppModel {
         shownTrend = sm?.trend
         shownAt = Date()
         if text != labelText { labelText = text }
+        var spoken = ["Thermal"]
+        if let hot { spoken.append("\(temp(hot))\(sm?.trend.map { ", \($0.rawValue)" } ?? "")") }
+        if let rpm { spoken.append(rpm < 1 ? "fans off" : "fans \(Int(rpm)) rpm") }
+        if hot == nil && rpm == nil { spoken.append("no readings") }
+        let a11y = spoken.joined(separator: ", ")
+        if a11y != labelAccessibility { labelAccessibility = a11y }
     }
 
     // MARK: Actions
@@ -464,10 +473,20 @@ final class AppModel {
 
     // MARK: Formatting
 
+    var tempUnit: String { useFahrenheit ? "°F" : "°C" }
+
+    /// A temperature in the user's unit, as a number (charts).
+    func displayTemp(_ celsius: Double) -> Double { useFahrenheit ? celsius * 9 / 5 + 32 : celsius }
+
     func temp(_ celsius: Double?, unit: Bool = true) -> String {
         guard let c = celsius else { return "–" }
-        let v = useFahrenheit ? c * 9 / 5 + 32 : c
-        return String(format: "%.0f", v) + (unit ? (useFahrenheit ? "°F" : "°C") : "°")
+        return displayTemp(c).formatted(.number.precision(.fractionLength(0))) + (unit ? tempUnit : "°")
+    }
+
+    /// A temperature difference (offset, hysteresis, rate) in the user's unit: "8 °C" / "14 °F".
+    func tempDelta(_ celsius: Double, decimals: Int = 0) -> String {
+        let v = useFahrenheit ? celsius * 9 / 5 : celsius
+        return v.formatted(.number.precision(.fractionLength(0...decimals))) + " " + tempUnit
     }
 
     // MARK: Launch at login

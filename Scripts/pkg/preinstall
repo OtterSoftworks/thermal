@@ -1,4 +1,14 @@
 #!/bin/bash
+# Apple Silicon and macOS 14+ only (the distribution checks this too; this covers installing the
+# component package directly).
+if [[ $(sysctl -n hw.optional.arm64 2>/dev/null) != 1 ]]; then
+    echo "Thermal needs a Mac with Apple Silicon." >&2
+    exit 1
+fi
+if (( $(sw_vers -productVersion | cut -d. -f1) < 14 )); then
+    echo "Thermal needs macOS 14 or later." >&2
+    exit 1
+fi
 # Stop a running daemon first: it hands every fan back to macOS as it exits.
 launchctl bootout system/nl.ottersoftware.thermal.daemon 2>/dev/null || true
 pkill -x Thermal 2>/dev/null || true

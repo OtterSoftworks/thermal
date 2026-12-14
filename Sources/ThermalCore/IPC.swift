@@ -26,7 +26,6 @@ public enum ThermalService {
     func summaryChanged(_ summary: Data)
 }
 
-/// The few values a menu bar label needs.
 /// Fan tools that write to the SMC and would fight over the fans. Matched against process names
 /// (lowercased, first 32 characters), including their privileged helpers.
 public enum FanToolConflicts {
@@ -47,6 +46,7 @@ public enum FanToolConflicts {
     }
 }
 
+/// The few values a menu bar label needs.
 public struct ThermalSummary: Codable, Equatable, Sendable {
     /// Smoothed hotspot (see `ThermalStatus.hotspotSmoothed`).
     public var hotspot: Double?
@@ -64,6 +64,10 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
     public var profileRule: String?
     /// Set when the last self-check failed: fan control may not work on this macOS version.
     public var selfTestFailure: String?
+    /// The daemon's `ThermalVersion.current` (nil from daemons before 0.3).
+    public var daemonVersion: String?
+    /// The saved settings could not be used and were reset (see `ThermalStatus.configNotice`).
+    public var configNotice: String?
     /// Other fan tools found running, or "another program" when our targets get overwritten.
     public var conflicts: [String]?
     /// Smoothed CPU / GPU averages (for a menu bar label showing one of them).
@@ -88,6 +92,8 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
         gpu = status.displayGroups?["gpu"] ?? status.groups["gpu"]?.mean
         conflicts = status.conflicts
         profileRule = status.profileRule
+        daemonVersion = status.daemonVersion
+        configNotice = status.configNotice
         if let r = status.selfTest, r.passed == false {
             selfTestFailure = r.firstFailure.map { "\($0.name): \($0.detail)" }
         }
@@ -100,7 +106,8 @@ public struct ThermalSummary: Codable, Equatable, Sendable {
         if emergency != old.emergency || boosting != old.boosting || profileID != old.profileID
             || hotspotSource != old.hotspotSource || trend != old.trend || pressure != old.pressure
             || autoModifiers != old.autoModifiers || profileRule != old.profileRule
-            || conflicts != old.conflicts || selfTestFailure != old.selfTestFailure { return true }
+            || conflicts != old.conflicts || selfTestFailure != old.selfTestFailure
+            || daemonVersion != old.daemonVersion || configNotice != old.configNotice { return true }
         if (maxRPM < 1) != (old.maxRPM < 1) || abs(maxRPM - old.maxRPM) >= 100 { return true }
         func moved(_ a: Double?, _ b: Double?) -> Bool {
             switch (a, b) {
@@ -219,6 +226,11 @@ public struct ThermalStatus: Codable, Sendable {
     public var profilePinned: Bool?
     /// The last (or running) self-check.
     public var selfTest: SelfTestReport?
+    /// The daemon's `ThermalVersion.current` (nil from daemons before 0.3).
+    public var daemonVersion: String?
+    /// Set when the saved settings could not be used and the defaults were loaded instead
+    /// (cleared once a new config is saved).
+    public var configNotice: String?
     /// Learn mode: busy processes no workload rule knows (not dismissed).
     public var suggestions: [WorkloadSuggestion]?
     /// The profile picked in the menu/CLI (the default when no rule decides).

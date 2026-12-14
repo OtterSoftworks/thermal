@@ -2,12 +2,15 @@ import Foundation
 import SMCKit
 import ThermalCore
 
-func usage() -> Never {
-    print("""
+/// Prints the usage; exits 0 when asked for (help), 2 after a usage error.
+func usage(_ code: Int32 = 2) -> Never {
+    let text = """
     fanctl: control Thermal's fan daemon
 
       fanctl [status] [--json]          Fans, temperatures, active profile and why (--json: all sensors)
+      fanctl help                       This text
       fanctl watch                      Live status, refreshed every second
+      fanctl --version                  fanctl and daemon versions
       fanctl profiles [--json]          List profiles and modifiers
       fanctl profile ID                 Switch the base profile (apple, silent, balanced, performance, max)
       fanctl profile new NAME [--from ID]   Copy a profile (default: balanced) under a new name
@@ -23,17 +26,19 @@ func usage() -> Never {
       fanctl rule ID on|off             Enable or disable one automation rule
       fanctl history [1h|6h|24h|DURATION] [--json]   Temperatures, fan use and events (default 1h)
       fanctl config get | set FILE      Read or replace the daemon's JSON config
-      fanctl sensors                    Named sensors and group summary (direct, no daemon)
+      fanctl sensors [--all]            Sensor groups, read directly (no daemon); --all: every sensor
       fanctl fanmap [--seconds N]       Experiment: which sensors each fan cools (~5 min, loud)
       fanctl learn [add NAME [MODIFIER] | dismiss NAME]   Busy processes no workload knows (default modifier: build)
       fanctl doctor [--last]            Check that fan control works (spins the fans ~15 s); --last: last result
       fanctl bench [--minutes N] [--profile ID]   Same CPU load under Apple Auto and a profile; compare
-      fanctl diag …                     Low-level SMC diagnostics (see `fanctl diag`)
+      fanctl diag [COMMAND]             Low-level SMC diagnostics (keys, fans, test, auto; `fanctl diag` lists them)
 
     Shortcuts / launchers: open "thermal://boost?minutes=15", thermal://profile/silent, thermal://open/control
     Workflow example:  fanctl mod build on && cargo build --release; fanctl mod build off
-    """)
-    exit(2)
+    Durations: 90s, 15m, 1h (a bare number is minutes). Full reference: docs/fanctl.md
+    """
+    if code == 0 { print(text) } else { fputs(text + "\n", stderr) }
+    exit(code)
 }
 
 func formatSpan(_ s: Double) -> String {
@@ -53,17 +58,6 @@ func printJSON<T: Encodable>(_ value: T) {
 func fail(_ error: Any) -> Never {
     fputs("fanctl: \(error)\n", stderr)
     exit(1)
-}
-
-func parseDuration(_ s: String) -> Double? {
-    let units: [Character: Double] = ["s": 1, "m": 60, "h": 3600]
-    if let unit = s.last, let mult = units[unit], let n = Double(s.dropLast()) { return n * mult }
-    return Double(s).map { $0 * 60 } // bare number = minutes
-}
-
-func formatDuration(_ s: Double) -> String {
-    s >= 3600 ? String(format: "%dh%02dm", Int(s) / 3600, Int(s) % 3600 / 60)
-        : s >= 60 ? String(format: "%dm%02ds", Int(s) / 60, Int(s) % 60) : "\(Int(s))s"
 }
 
 func printStatus(_ st: ThermalStatus) {
@@ -89,7 +83,8 @@ func printStatus(_ st: ThermalStatus) {
     if let h = st.hotspot { print(String(format: "\n  Hotspot (curves & safety): %.1f °C", h)) }
 }
 
-let args = Array(CommandLine.arguments.dropFirst())
+var args = Array(CommandLine.arguments.dropFirst())
+if args.first == "--json" { args.insert("status", at: 0) } // `fanctl --json` = `fanctl status --json`
 let cmd = args.first ?? "status"
 let rest = Array(args.dropFirst())
 let json = rest.contains("--json")
@@ -124,12 +119,7 @@ do {
         for p in config.profiles { print("  \(p.id == config.activeProfile ? "●" : " ") \(p.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(p.name)") }
         print("Modifiers (stack on top of the profile):")
         for m in config.modifiers {
-            var parts: [String] = []
-            if m.minPercent > 0 { parts.append("min \(Int(m.minPercent))%") }
-            if m.addPercent > 0 { parts.append("+\(Int(m.addPercent))%") }
-            if m.curveOffset > 0 { parts.append("ramp \(Int(m.curveOffset)) °C earlier") }
-            if let cap = m.maxPercent { parts.append("cap \(Int(cap))%") }
-            print("    \(m.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(m.name): \(parts.joined(separator: ", "))")
+            print("    \(m.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(m.name): \(m.effectSummary())")
         }
 
     case "profile":
@@ -141,7 +131,7 @@ do {
             let fromID = rest.firstIndex(of: "--from").flatMap { rest.indices.contains($0 + 1) ? rest[$0 + 1] : nil } ?? "balanced"
             guard var p = config.profile(fromID) else { fail("unknown profile '\(fromID)'") }
             p.name = rest[1]
-            p.id = rest[1].lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }.reduce(into: "") { $0.append($1) }
+            p.id = Parse.profileID(fromName: rest[1])
             guard !p.id.isEmpty, config.profile(p.id) == nil else { fail("a profile with id '\(p.id)' exists") }
             config.profiles.append(p)
             try DaemonClient.perform(.putConfig(config))
@@ -166,21 +156,16 @@ do {
         var config = try loadConfig()
         guard let pi = config.profiles.firstIndex(where: { $0.id == id }) else { fail("unknown profile '\(id)'") }
         var p = config.profiles[pi]
-        let fan = rest.firstIndex(of: "--fan").flatMap { rest.indices.contains($0 + 1) ? Int(rest[$0 + 1]) : nil }
+        var fan: Int?
+        if let i = rest.firstIndex(of: "--fan") {
+            guard rest.indices.contains(i + 1), let n = Int(rest[i + 1]), n >= 0 else { fail("--fan needs a fan number, e.g. --fan 0") }
+            fan = n
+        }
         if rest.count >= 3, rest[1] == "set" {
             guard !BuiltIn.profiles.contains(where: { $0.id == id }) else {
                 fail("built-in profiles can't be edited; copy it first: fanctl profile new \"My \(p.name)\" --from \(id)")
             }
-            var points: [CurvePoint] = []
-            for pair in rest[2].split(separator: ",") {
-                let v = pair.split(separator: ":").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                guard v.count == 2, (20...110).contains(v[0]), (0...100).contains(v[1]) else {
-                    fail("bad point '\(pair)': use °C:percent, e.g. 70:25")
-                }
-                points.append(CurvePoint(v[0], v[1]))
-            }
-            guard points.count >= 2 else { fail("a curve needs at least two points") }
-            points.sort { $0.celsius < $1.celsius }
+            let points = try Parse.curvePoints(rest[2])
             let fans = fan.map { [$0] } ?? Array(0..<max(1, p.fans.count))
             for i in fans {
                 guard case .curve(var c) = p.mode(forFan: i) else { fail("fan \(i) of '\(id)' is not on a curve") }
@@ -211,47 +196,44 @@ do {
         let st = try DaemonClient.status()
         let fans: [FanStatus] = rest[0] == "all" ? st.fans : (Int(rest[0]).flatMap { i in st.fans.first { $0.index == i } }.map { [$0] } ?? [])
         guard !fans.isEmpty else { fail("no fan '\(rest[0])' (fans: \(st.fans.map { String($0.index) }.joined(separator: ", ")), or 'all')") }
-        let value = rest[1].lowercased()
         for f in fans {
-            let mode: FanMode?
-            if value == "clear" { mode = nil }
-            else if value == "auto" { mode = .system }
-            else if value.hasSuffix("%"), let p = Double(value.dropLast()) { mode = .fixed(percent: min(max(p, 0), 100)) }
-            else if let r = Double(value.replacingOccurrences(of: "rpm", with: "")) {
-                mode = .fixed(percent: min(max((r - f.minRPM) / (f.maxRPM - f.minRPM) * 100, 0), 100))
-            } else { usage() }
+            let mode = try Parse.fanPin(rest[1], minRPM: f.minRPM, maxRPM: f.maxRPM)
             try DaemonClient.perform(.setFanOverride(fan: f.index, mode: mode))
         }
         print("ok")
 
     case "boost":
+        guard rest.count <= 1 else { usage() }
         if rest.first == "off" {
             try DaemonClient.perform(.boost(seconds: nil))
             print("Boost off")
         } else {
-            let secs = rest.first.flatMap(parseDuration) ?? 600
+            let secs = try rest.first.map(Parse.duration) ?? 600
             try DaemonClient.perform(.boost(seconds: secs))
             print("Boost for \(formatDuration(secs))")
         }
 
     case "mod":
-        guard rest.count >= 2 else { usage() }
-        let on = rest[1] == "on"
-        let secs = rest.count > 2 ? parseDuration(rest[2]) : nil
+        guard (2...3).contains(rest.count) else { usage() }
+        let on = try Parse.onOff(rest[1])
+        guard on || rest.count == 2 else { fail("a duration only applies when switching on") }
+        let secs = try rest.count > 2 ? Parse.duration(rest[2]) : nil
         try DaemonClient.perform(.setModifier(id: rest[0], on: on, seconds: secs))
         print("\(rest[0]) \(on ? "on" : "off (cooldown applies)")")
 
     case "workloads", "workload":
-        let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: DaemonClient.perform(.getConfig) ?? Data())
-        if rest.count == 2, rest[1] == "on" || rest[1] == "off" {
+        let config = try loadConfig()
+        if rest.count == 2 {
+            let on = try Parse.onOff(rest[1])
             var rules = config.effectiveWorkloads
             guard let i = rules.firstIndex(where: { $0.id == rest[0] }) else { fail("unknown workload '\(rest[0])'") }
-            rules[i].enabled = rest[1] == "on"
+            rules[i].enabled = on
             var c = config
             c.workloads = rules
             try DaemonClient.perform(.putConfig(c))
-            print("\(rules[i].name): detection \(rest[1])")
+            print("\(rules[i].name): detection \(on ? "on" : "off")")
         } else {
+            guard rest.allSatisfy({ $0 == "--json" }) else { usage() }
             let liveList = try DaemonClient.status().workloads ?? []
             if json {
                 struct Out: Encodable { let rules: [WorkloadRule]; let live: [WorkloadMatch] }
@@ -270,16 +252,18 @@ do {
         }
 
     case "rules", "rule":
-        let config = try ThermalJSON.decoder().decode(ThermalConfig.self, from: DaemonClient.perform(.getConfig) ?? Data())
-        if rest.count == 2, rest[1] == "on" || rest[1] == "off" {
+        let config = try loadConfig()
+        if rest.count == 2 {
+            let on = try Parse.onOff(rest[1])
             var rules = config.effectiveRules
             guard let i = rules.firstIndex(where: { $0.id == rest[0] }) else { fail("unknown rule '\(rest[0])'") }
-            rules[i].enabled = rest[1] == "on"
+            rules[i].enabled = on
             var c = config
             c.rules = rules
             try DaemonClient.perform(.putConfig(c))
-            print("\(rules[i].name): \(rest[1])")
+            print("\(rules[i].name): \(on ? "on" : "off")")
         } else {
+            guard rest.allSatisfy({ $0 == "--json" }) else { usage() }
             let st = try DaemonClient.status(detail: true)
             if json {
                 struct Out: Encodable { let rules: [AutomationRule]; let matching: [String]; let conditionHolds: [String: [Bool?]]; let profileRule: String? }
@@ -317,7 +301,7 @@ do {
         }
 
     case "history":
-        let seconds = rest.first { !$0.hasPrefix("-") }.flatMap(parseDuration) ?? 3600
+        let seconds = try rest.first { !$0.hasPrefix("-") }.map(Parse.duration) ?? 3600
         let h = try DaemonClient.history(seconds: seconds, maxPoints: 48)
         if json { printJSON(h); break }
         let s = h.summary
@@ -337,7 +321,9 @@ do {
                 })
             }
             print("  CPU  " + spark(h.samples.map(\.cpu), lo: 35, hi: 95) + "  (35–95 °C)")
-            print("  Fans " + spark(h.samples.map { $0.rpm.max() }, lo: 0, hi: 5800) + "  (0–5800 rpm)")
+            // Scale to this Mac's fastest fan (fall back to the fastest speed recorded).
+            let top = (try? DaemonClient.status().fans.map(\.maxRPM).max()).flatMap { $0 } ?? max(s.rpmMax, 1000)
+            print("  Fans " + spark(h.samples.map { $0.rpm.max() }, lo: 0, hi: top) + "  (0–\(Int(top)) rpm)")
         }
         if !h.events.isEmpty {
             print("Events:")
@@ -396,8 +382,17 @@ do {
     case "diag":
         runDiag(rest)
 
+    case "--version", "version":
+        print("fanctl \(ThermalVersion.current)")
+        if let st = try? DaemonClient.status() {
+            print("daemon \(st.daemonVersion ?? "older than 0.3")")
+            if let note = ThermalVersion.mismatch(daemon: st.daemonVersion) { print(note) }
+        } else {
+            print("daemon not reachable")
+        }
+
     case "-h", "--help", "help":
-        usage()
+        usage(0)
 
     default:
         usage()

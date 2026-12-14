@@ -318,13 +318,17 @@ static io_connect_t g_guard_conn;
 static uint32_t g_guard_keys[16], g_guard_sizes[16];
 static volatile sig_atomic_t g_guard_count;
 
-static void csmc_crash_handler(int sig) {
+static void csmc_guard_zero(void) {
     // Only an IOKit call per key: no allocation, no locks, no Swift runtime.
     static const uint8_t zeros[32] = {0};
     for (int i = 0; i < g_guard_count; i++) {
         uint32_t size = g_guard_sizes[i] > 32 ? 32 : g_guard_sizes[i];
         csmc_write(g_guard_conn, g_guard_keys[i], zeros, size);
     }
+}
+
+static void csmc_crash_handler(int sig) {
+    csmc_guard_zero();
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -351,10 +355,52 @@ void csmc_crash_guard_install(io_connect_t conn, const uint32_t *keys, const uin
     for (int i = 0; i < 6; i++) sigaction(sigs[i], &sa, NULL);
 }
 
-// MARK: - Stress load (fanctl bench)
+// MARK: - Watchdog
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
+
+static atomic_uint_fast64_t g_wd_beat;
+static atomic_bool g_wd_paused;
+static uint64_t g_wd_timeout_ns;
+
+// Uptime clock: stops while the Mac sleeps, so a wake is not mistaken for a hang.
+static uint64_t csmc_uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static void *csmc_watchdog_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep(1);
+        if (atomic_load(&g_wd_paused)) continue;
+        if (csmc_uptime_ns() - atomic_load(&g_wd_beat) <= g_wd_timeout_ns) continue;
+        csmc_guard_zero();
+        static const char msg[] = "thermald watchdog: control loop stalled; fans handed back to macOS, aborting\n";
+        write(2, msg, sizeof(msg) - 1);
+        abort();
+    }
+    return NULL;
+}
+
+void csmc_watchdog_start(double timeout_seconds) {
+    static int started = 0;
+    if (started) return;
+    started = 1;
+    g_wd_timeout_ns = (uint64_t)(timeout_seconds * 1e9);
+    atomic_store(&g_wd_beat, csmc_uptime_ns());
+    pthread_t t;
+    if (pthread_create(&t, NULL, csmc_watchdog_loop, NULL) == 0) pthread_detach(t);
+}
+
+void csmc_watchdog_beat(void) { atomic_store(&g_wd_beat, csmc_uptime_ns()); }
+
+void csmc_watchdog_pause(bool paused) {
+    if (!paused) atomic_store(&g_wd_beat, csmc_uptime_ns());
+    atomic_store(&g_wd_paused, paused);
+}
+
+// MARK: - Stress load (fanctl bench)
 
 static atomic_bool g_stress_run;
 static atomic_uint_fast64_t g_stress_rounds;

@@ -67,7 +67,7 @@ final class DaemonClient: @unchecked Sendable {
     private static func describe(_ error: Error) -> String {
         let ns = error as NSError
         if ns.domain == NSCocoaErrorDomain && (ns.code == 4097 || ns.code == 4099) {
-            return "The Thermal daemon is not running. Install it with Scripts/install.sh."
+            return "The Thermal daemon is not running. Reinstall Thermal (the .pkg or Scripts/install.sh); `fanctl doctor` shows details."
         }
         return ns.localizedDescription
     }

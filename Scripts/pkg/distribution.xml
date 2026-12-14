@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Product archive wrapper for Thermal's component package (Scripts/make-pkg.sh fills in
+     @VERSION@). Installer refuses Intel Macs and macOS older than 14 with its own message. -->
+<installer-gui-script minSpecVersion="2">
+    <title>Thermal</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <domains enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="nl.ottersoftware.thermal.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="nl.ottersoftware.thermal.pkg" visible="false">
+        <pkg-ref id="nl.ottersoftware.thermal.pkg"/>
+    </choice>
+    <pkg-ref id="nl.ottersoftware.thermal.pkg" version="@VERSION@" onConclusion="none">component.pkg</pkg-ref>
+</installer-gui-script>

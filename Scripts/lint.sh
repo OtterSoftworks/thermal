@@ -25,6 +25,13 @@ if $FIX; then
     swiftformat . --quiet || status=1
     step "swiftlint (fix)"
     swiftlint lint --fix --quiet || status=1
+    # Autocorrect can be wrong (e.g. `x.count == 0` → `x.isEmpty` on a type without isEmpty).
+    step "build (after fixes)"
+    # Tests too; with only the Command Line Tools the testing macros need their plugin path (as in test.sh).
+    plugin=/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+    flags=()
+    if [[ -d $plugin ]]; then flags=(-Xswiftc -plugin-path -Xswiftc "$plugin"); fi
+    swift build --quiet --build-tests ${flags[@]+"${flags[@]}"} || status=1
 fi
 
 step "swiftformat"

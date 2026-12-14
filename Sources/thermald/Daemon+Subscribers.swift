@@ -16,7 +16,8 @@ extension Daemon {
             let uid = connection.effectiveUserIdentifier
             let mine = subscriberOrder.filter { subscribers[$0]?.effectiveUserIdentifier == uid }
             if mine.count >= Self.maxSubscribersPerUser, let oldest = mine.first {
-                Log.info("uid \(uid): \(mine.count) subscriptions, dropping the oldest")
+                // No log line: a client looping subscriptions must not be able to fill the log.
+                subscribers[oldest]?.invalidate()
                 subscribers[oldest] = nil
                 subscriberOrder.removeAll { $0 == oldest }
             }
@@ -53,6 +54,8 @@ extension Daemon {
             s.selfTestFailure = r.firstFailure.map { "\($0.name): \($0.detail)" }
         }
         s.conflicts = currentConflicts()
+        s.daemonVersion = ThermalVersion.current
+        s.configNotice = configNotice
         s.cpu = displayTemps.values["cpu"]
         s.gpu = displayTemps.values["gpu"]
         return s

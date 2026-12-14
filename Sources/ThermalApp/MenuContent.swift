@@ -12,6 +12,7 @@ struct MenuContent: View {
         VStack(alignment: .leading, spacing: 0) {
             ConflictBanner().padding(.horizontal, 12).padding(.top, 10)
             SelfCheckBanner().padding(.horizontal, 12).padding(.top, 6)
+            VersionBanner().padding(.horizontal, 12).padding(.top, 6)
             ActionErrorBanner().padding(.horizontal, 12).padding(.top, 6)
             if let st = model.status {
                 header(st)
@@ -69,6 +70,11 @@ struct MenuContent: View {
 
     private func fans(_ st: ThermalStatus) -> some View {
         VStack(spacing: 6) {
+            if st.fans.isEmpty {
+                Label("This Mac has no fans: Thermal only shows temperatures.", systemImage: "fan.slash")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             ForEach(st.fans, id: \.index) { fan in
                 FanRow(fan: fan, pinned: st.overrides[fan.index] != nil)
             }
@@ -85,7 +91,7 @@ struct MenuContent: View {
                 Text(model.temp(st.hotspotSmoothed ?? st.hotspot) + (st.hotspotTrend?.arrow ?? "")).font(.title2.monospacedDigit().weight(.semibold))
                 VStack(alignment: .leading, spacing: 0) {
                     Text("\(st.hotspotSource ?? "–") average").font(.callout)
-                    Text(trendText(st)).font(.caption2).foregroundStyle(.secondary)
+                    Text(trendText(st, model: model)).font(.caption2).foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 0) {
@@ -178,6 +184,9 @@ struct FanRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(fan.name)
+            .accessibilityValue("\(rpmText(fan.actualRPM)), \(controlText)")
             Menu {
                 Button("Follow profile") { model.setFan(fan.index, mode: nil) }
                 Button("macOS automatic") { model.setFan(fan.index, mode: .system) }
@@ -187,6 +196,7 @@ struct FanRow: View {
                 }
             } label: {
                 Image(systemName: pinned ? "pin.fill" : "ellipsis.circle")
+                    .accessibilityLabel("\(fan.name) speed\(pinned ? ", set by hand" : "")")
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -264,15 +274,11 @@ struct MenuRow: View {
     }
 }
 
-/// "rising 4 °C/min", "falling 2 °C/min" or "stable".
-func trendText(_ st: ThermalStatus) -> String {
+/// "rising 4 °C/min", "falling 2 °C/min" or "stable", in the user's unit.
+@MainActor
+func trendText(_ st: ThermalStatus, model: AppModel) -> String {
     guard let trend = st.hotspotTrend, trend != .stable, let rate = st.hotspotRate else { return "stable" }
-    return "\(trend.rawValue) \(Int(abs(rate).rounded())) °C/min"
-}
-
-func formatDuration(_ s: Double) -> String {
-    s >= 3600 ? String(format: "%dh %02dm", Int(s) / 3600, Int(s) % 3600 / 60)
-        : s >= 60 ? String(format: "%dm %02ds", Int(s) / 60, Int(s) % 60) : "\(Int(s))s"
+    return "\(trend.rawValue) \(model.tempDelta(abs(rate)))/min"
 }
 
 /// "Locked together" state of the fans, with a one-click toggle.
@@ -337,6 +343,24 @@ struct ActionErrorBanner: View {
 }
 
 /// Shown when the last self-check failed (e.g. after a macOS update changed the fan handover).
+/// The daemon runs another version than the app (e.g. only one of them was updated), or the
+/// saved settings were reset.
+struct VersionBanner: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let summary = model.summary, let note = ThermalVersion.mismatch(daemon: summary.daemonVersion) ?? summary.configNotice {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
+                Text(note).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+        }
+    }
+}
+
 struct SelfCheckBanner: View {
     @Environment(AppModel.self) private var model
 

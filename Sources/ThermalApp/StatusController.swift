@@ -83,6 +83,7 @@ final class StatusController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         image?.isTemplate = true
         button.image = image
         button.title = model.labelText.isEmpty ? "" : " " + model.labelText
+        button.setAccessibilityLabel(model.labelAccessibility)
     }
 
     /// Re-renders only when labelSymbol/labelText change (they are throttled in AppModel).
@@ -90,6 +91,7 @@ final class StatusController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         withObservationTracking {
             _ = model.labelSymbol
             _ = model.labelText
+            _ = model.labelAccessibility
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.render()

@@ -39,13 +39,8 @@ enum AutomationSearch {
 }
 
 enum ModifierText {
-    static func effects(_ m: Modifier) -> String {
-        var parts: [String] = []
-        if m.minPercent > 0 { parts.append("at least \(Int(m.minPercent)) %") }
-        if m.addPercent > 0 { parts.append("+\(Int(m.addPercent)) %") }
-        if m.curveOffset > 0 { parts.append("ramps \(Int(m.curveOffset)) °C earlier") }
-        if let cap = m.maxPercent { parts.append("at most \(Int(cap)) %") }
-        return parts.joined(separator: " · ")
+    static func effects(_ m: Modifier, delta: (Double) -> String = { "\(Int($0)) °C" }) -> String {
+        m.effectSummary(delta: delta)
     }
 
     static func cooldown(_ m: Modifier, temp: (Double) -> String) -> String {
@@ -204,12 +199,13 @@ struct ModifierDetail: View {
                     GroupBox {
                         preview.padding(4)
                     } label: { Label("Effect on the curve", systemImage: "chart.xyaxis.line") }
-                    Text("Modifiers stack on whatever profile is active: ramp-earlier offsets and raises add up (max 20 °C / 50 %), the highest minimum and the lowest cap win. Safety always overrides. The preview updates as you edit, before saving.")
+                    Text("Modifiers stack on whatever profile is active: ramp-earlier offsets and raises add up (max \(model.tempDelta(ModifierEffect.maxTotalOffset)) / \(Int(ModifierEffect.maxTotalAdd)) %), the highest minimum and the lowest cap win. Safety always overrides. The preview updates as you edit, before saving.")
                         .font(.caption).foregroundStyle(.secondary)
 
                     GroupBox("Effect") {
                         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            stepRow("Ramp earlier by", d.curveOffset, 0...20, 1, "°C", "The curve acts as if it were this much warmer.")
+                            stepRow("Ramp earlier by", d.curveOffset, 0...20, 1, "", "The curve acts as if it were this much warmer.",
+                                    display: { model.tempDelta($0) })
                             stepRow("Raise by", d.addPercent, 0...50, 5, "%", "Added to the curve's output.")
                             stepRow("At least", d.minPercent, 0...100, 5, "%", "Floor; also takes the fans from macOS while on.")
                             GridRow {
@@ -272,11 +268,11 @@ struct ModifierDetail: View {
     private var preview: some View { ModifierEffectPreview(modifier: draft) }
 
     private func stepRow(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, _ step: Double,
-                         _ unit: String, _ help: String) -> some View {
+                         _ unit: String, _ help: String, display: ((Double) -> String)? = nil) -> some View {
         GridRow {
             Text(title)
             Stepper(value: value, in: range, step: step) {
-                Text("\(Int(value.wrappedValue)) \(unit)").monospacedDigit().frame(width: 56, alignment: .trailing)
+                Text(display?(value.wrappedValue) ?? "\(Int(value.wrappedValue)) \(unit)").monospacedDigit().frame(width: 56, alignment: .trailing)
             }
             Text(help).font(.caption).foregroundStyle(.secondary)
         }
@@ -313,11 +309,11 @@ struct ModifierEffectPreview: View {
                 }
                 legendRow(color: .accentColor, dash: false, title: "\(p.name) (active profile)", detail: nil)
                 legendRow(color: .orange, dash: true, title: "With \(modifier.name)",
-                          detail: OverlayText.describe(alone).isEmpty ? "no change" : OverlayText.describe(alone))
+                          detail: OverlayText.describe(alone, delta: delta).isEmpty ? "no change" : OverlayText.describe(alone, delta: delta))
                 if let stack {
                     legendRow(color: .red, dash: true,
                               title: "Stacked: " + (others.map(\.name) + [modifier.name]).joined(separator: " + "),
-                              detail: OverlayText.describe(stack) + stackNote(others + [modifier]))
+                              detail: OverlayText.describe(stack, delta: delta) + stackNote(others + [modifier]))
                 }
             }
         }
@@ -333,10 +329,12 @@ struct ModifierEffectPreview: View {
         }
     }
 
+    private func delta(_ c: Double) -> String { model.tempDelta(c) }
+
     /// Notes where the stacking limits kicked in.
     private func stackNote(_ mods: [Modifier]) -> String {
         var notes: [String] = []
-        if mods.map(\.curveOffset).reduce(0, +) > ModifierEffect.maxTotalOffset { notes.append("offset limited to \(Int(ModifierEffect.maxTotalOffset)) °C") }
+        if mods.map(\.curveOffset).reduce(0, +) > ModifierEffect.maxTotalOffset { notes.append("offset limited to \(model.tempDelta(ModifierEffect.maxTotalOffset))") }
         if mods.map(\.addPercent).reduce(0, +) > ModifierEffect.maxTotalAdd { notes.append("raise limited to \(Int(ModifierEffect.maxTotalAdd)) %") }
         return notes.isEmpty ? "" : " (" + notes.joined(separator: ", ") + ")"
     }
@@ -350,7 +348,7 @@ struct EffectPreviewChart: View {
     let effect: ModifierEffect
     var stack: ModifierEffect?
 
-    private func x(_ c: Double) -> Double { model.useFahrenheit ? c * 9 / 5 + 32 : c }
+    private func x(_ c: Double) -> Double { model.displayTemp(c) }
 
     var body: some View {
         Chart {
@@ -373,8 +371,10 @@ struct EffectPreviewChart: View {
         }
         .chartXScale(domain: x(30)...x(105))
         .chartYScale(domain: 0...100)
-        .chartXAxisLabel(model.useFahrenheit ? "°F" : "°C")
+        .chartXAxisLabel(model.tempUnit)
         .chartYAxisLabel("fan %")
+        .accessibilityLabel("Effect on the fan curve")
+        .accessibilityValue(OverlayText.describe(effect, delta: { model.tempDelta($0) }))
     }
 }
 
@@ -607,12 +607,12 @@ struct ActiveModifiersCard: View {
                                 Text(model.phaseText(active)).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Text(ModifierText.effects(m)).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                            Text(ModifierText.effects(m, delta: { model.tempDelta($0) })).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                         }
                     }
                     if mods.count > 1 {
                         Divider()
-                        Text("Combined: " + OverlayText.describe(ModifierEffect.combine(model.modifiersInEffect())))
+                        Text("Combined: " + OverlayText.describe(ModifierEffect.combine(model.modifiersInEffect()), delta: { model.tempDelta($0) }))
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }

@@ -279,7 +279,7 @@ public enum BuiltIn {
                      below: .minimum, rampUpPercentPerSecond: 30)),
     ])
 
-    public static let max = Profile(id: "max", name: "Full Blast", symbol: "wind", fans: [.fixed(percent: 100)])
+    public static let max = Profile(id: "max", name: "Max", symbol: "wind", fans: [.fixed(percent: 100)])
 
     public static let profiles = [apple, silent, balanced, performance, max]
 

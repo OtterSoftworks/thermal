@@ -155,6 +155,10 @@ struct OverviewPage: View {
                         }
                     }
 
+                    if st.fans.isEmpty {
+                        Label("This Mac has no fans: Thermal only shows temperatures.", systemImage: "fan.slash")
+                            .foregroundStyle(.secondary)
+                    }
                     HStack(spacing: 0) {
                         ForEach(Array(st.fans.enumerated()), id: \.element.index) { n, fan in
                             if n > 0 { FanLockBadge() }
@@ -187,7 +191,7 @@ struct OverviewPage: View {
                             GridRow {
                                 Text("Warmest: \(st.hotspotSource ?? "–")").bold()
                                 Text(model.temp(st.hotspotSmoothed ?? st.hotspot) + (st.hotspotTrend?.arrow ?? "")).monospacedDigit().bold()
-                                Text(trendText(st)).monospacedDigit().foregroundStyle(.secondary)
+                                Text(trendText(st, model: model)).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -238,6 +242,7 @@ struct FanCard: View {
                 Text(fan.source).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(4)
+            .accessibilityElement(children: .combine)
         }
         .frame(maxWidth: .infinity)
     }
@@ -248,7 +253,13 @@ struct HistoryCharts: View {
     private var points: [HistoryPoint] { model.history }
     private var fahrenheit: Bool { model.useFahrenheit }
 
-    private func t(_ c: Double) -> Double { fahrenheit ? c * 9 / 5 + 32 : c }
+    private func t(_ c: Double) -> Double { model.displayTemp(c) }
+
+    /// "CPU average between 41 °C and 63 °C, now 48 °C" for VoiceOver.
+    private func range(_ values: [Double], _ what: String, _ format: (Double?) -> String) -> String {
+        guard let lo = values.min(), let hi = values.max(), let now = values.last else { return "no data" }
+        return "\(what) between \(format(lo)) and \(format(hi)), now \(format(now))"
+    }
 
     var body: some View {
         if points.count < 2 {
@@ -280,7 +291,9 @@ struct HistoryCharts: View {
                 }
                 .chartXScale(domain: domain)
                 .chartForegroundStyleScale(["CPU avg": Color.orange, "GPU avg": Color.green])
-                .chartYAxisLabel(fahrenheit ? "°F" : "°C")
+                .chartYAxisLabel(model.tempUnit)
+                .accessibilityLabel("Temperature history")
+                .accessibilityValue(range(points.compactMap(\.cpu), "CPU average") { model.temp($0) })
                 Chart {
                     ForEach(points) { p in
                         ForEach(Array(p.rpm.enumerated()), id: \.offset) { i, rpm in
@@ -291,6 +304,8 @@ struct HistoryCharts: View {
                 }
                 .chartXScale(domain: domain)
                 .chartYAxisLabel("rpm")
+                .accessibilityLabel("Fan speed history")
+                .accessibilityValue(range(points.compactMap { $0.rpm.max() }, "fastest fan") { "\(Int($0 ?? 0)) rpm" })
             }
         }
     }
@@ -480,6 +495,7 @@ func temperatureColor(_ c: Double?) -> Color {
 
 /// Horizontal min–max range on a 20–110 °C scale with an average tick.
 struct RangeBar: View {
+    @Environment(AppModel.self) private var model
     let stats: SensorStats
 
     var body: some View {
@@ -501,6 +517,9 @@ struct RangeBar: View {
             }
         }
         .frame(width: 120, height: 6)
+        .accessibilityElement()
+        .accessibilityLabel("Range")
+        .accessibilityValue("lowest \(model.temp(stats.min)), average \(model.temp(stats.mean)), highest \(model.temp(stats.max))")
     }
 }
 

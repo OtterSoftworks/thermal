@@ -6,11 +6,16 @@ import ThermalCore
 
 extension Daemon {
     func startSelfTest(automatic: Bool) throws {
+        if driver.limits.isEmpty { throw DaemonError("this Mac has no fans") }
         if selfTest != nil { throw DaemonError("a self-check is already running") }
         if suspended { throw DaemonError("the Mac is going to sleep") }
         if last?.emergency == true { throw DaemonError("emergency cooling is active; try again when it has cooled down") }
         if let t = last?.hotspot, t >= config.safety.triggerCelsius - 15 {
             throw DaemonError(String(format: "too hot right now (%.0f °C); try again when it has cooled down", t))
+        }
+        // The check drives the fans at its own speed: not while they need more than that.
+        if lastCommands.contains(where: { $0.percentValue > SelfTestRun.spinPercent }) {
+            throw DaemonError("the fans are busy cooling; try again when the Mac is idle")
         }
         var report = SelfTestReport(started: Date(), os: SelfTestStore.currentOS, automatic: automatic)
         // Static checks.
@@ -68,6 +73,7 @@ extension Daemon {
     }
 
     func scheduleAutomaticSelfTest(after seconds: Double) {
+        guard !driver.limits.isEmpty else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self else { return }
             do {

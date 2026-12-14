@@ -271,3 +271,55 @@ import Testing
         #expect(report.passed == nil) // not finished as a report until the daemon stamps it
     }
 }
+
+@Suite struct InputValidationTests {
+    @Test func pinnedFixedSpeedIsClamped() throws {
+        #expect(try FanMode.fixed(percent: 1e300).validated() == .fixed(percent: 100))
+        #expect(try FanMode.fixed(percent: -5).validated() == .fixed(percent: 0))
+    }
+
+    @Test func pinnedCurveIsValidatedLikeAProfileCurve() throws {
+        var c = Curve(points: [.init(90, 100), .init(50, 0)])
+        c.rampUpPercentPerSecond = 0
+        guard case .curve(let v) = try FanMode.curve(c).validated() else { Issue.record("not a curve"); return }
+        #expect(v.points.first?.celsius == 50)  // sorted
+        #expect(v.rampUpPercentPerSecond >= 1) // a ramp of 0 would freeze the fan
+        let tooMany = Curve(points: (0..<40).map { CurvePoint(Double(30 + $0), Double($0)) })
+        #expect(throws: ConfigError.self) { try FanMode.curve(tooMany).validated() }
+    }
+
+    @Test func conditionsAndWorkloadsAreClamped() throws {
+        var c = ThermalConfig.default
+        c.rules = [AutomationRule(id: "r", name: "r", priority: 1, conditions: [.batteryBelow(percent: 1e300), .timeWindow(fromMinute: -5, toMinute: 99999)],
+                                  action: .profile(c.profiles[0].id))]
+        c.workloads = [WorkloadRule(id: "w", name: "w", processes: ["x"], minCPUPercent: .infinity, modifier: "missing")]
+        let v = try c.validated()
+        #expect(v.rules?.first?.conditions == [.batteryBelow(percent: 100), .timeWindow(fromMinute: 0, toMinute: 1439)])
+        #expect(v.workloads?.first?.minCPUPercent == 150)
+        #expect(v.workloads?.first?.enabled == false) // modifier doesn't exist
+    }
+
+    @Test func oversizedConfigsAreRefused() {
+        var c = ThermalConfig.default
+        c.rules = (0..<200).map { AutomationRule(id: "r\($0)", name: "r", priority: 1, conditions: [], action: .profile("balanced")) }
+        #expect(throws: ConfigError.self) { try c.validated() }
+        var d = ThermalConfig.default
+        d.profiles[0].name = String(repeating: "x", count: 10_000)
+        #expect((try? d.validated())?.profiles[0].name.count == 120)
+    }
+}
+
+@Suite struct VersionTests {
+    @Test func versionConstantMatchesTheVersionFile() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("VERSION")
+        let version = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(ThermalVersion.current == version)
+    }
+
+    @Test func mismatchNote() {
+        #expect(ThermalVersion.mismatch(daemon: ThermalVersion.current) == nil)
+        #expect(ThermalVersion.mismatch(daemon: "0.2.0")?.contains("0.2.0") == true)
+        #expect(ThermalVersion.mismatch(daemon: nil) != nil)
+    }
+}

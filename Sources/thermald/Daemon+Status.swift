@@ -9,6 +9,13 @@ extension Daemon {
     ///   status costs only a few fan reads on top of the last tick.
     func statusData(detail: Bool, includeSuggestions: Bool) -> Data? {
         guard let l = last else { return nil }
+        if !detail, let c = statusCache, c.tick == l.now, c.suggestions == includeSuggestions { return c.data }
+        let data = buildStatus(l, detail: detail, includeSuggestions: includeSuggestions)
+        if !detail, let data { statusCache = (l.now, includeSuggestions, data) }
+        return data
+    }
+
+    private func buildStatus(_ l: TickState, detail: Bool, includeSuggestions: Bool) -> Data? {
         var snapshot = l.snapshot
         if detail {
             let now = MonotonicClock.now
@@ -78,16 +85,7 @@ extension Daemon {
                              control: control, source: (overrides[i] != nil ? "override: " : "") + describe(mode))
         }
 
-        var reason = profile.name
-        if let rule = ruleResult?.profileRule { reason += " (rule: \(rule.name))" }
-        if !overrides.isEmpty { reason += " + manual override" }
-        for m in mods {
-            reason += " + \(m.name)\(m.phase == "active" ? "" : " (cooling down)")"
-            if let why = m.because, m.phase == "active" { reason += " because \(why)" }
-        }
-        if emergency { reason = "EMERGENCY (\(String(format: "%.0f", hotspot ?? 0)) °C) — \(reason)" }
-        if driver.isUnlocking { reason += " · taking control…" }
-        if let note = transitionNote { reason += " · \(note)" }
+        let reason = statusReason(profile: profile, modifiers: mods, emergency: emergency)
 
         var status = ThermalStatus(time: MonotonicClock.date, profileID: profile.id, profileName: profile.name, modifiers: mods,
                                    overrides: overrides, emergency: emergency, reason: reason, fans: fans,
@@ -101,6 +99,8 @@ extension Daemon {
         status.conflicts = currentConflicts()
         status.profilePinned = ruleResult?.pinned == true ? true : nil
         status.selfTest = selfTestReport
+        status.daemonVersion = ThermalVersion.current
+        status.configNotice = configNotice
 
         status.conditionHolds = Dictionary(config.effectiveRules.map { r in
             (r.id, r.conditions.map { AutomationRule.holds($0, in: ctx, userContextFresh: fresh) })
@@ -109,10 +109,23 @@ extension Daemon {
         return status
     }
 
+    /// One line on what drives the fans and why.
+    private func statusReason(profile: Profile, modifiers: [ActiveModifier], emergency: Bool) -> String {
+        var r = StatusReason(profileName: profile.name)
+        r.profileRule = ruleResult?.profileRule?.name
+        r.hasOverrides = !overrides.isEmpty
+        r.modifiers = modifiers
+        r.emergency = emergency
+        r.unlocking = driver.isUnlocking
+        r.transitionNote = transitionNote
+        r.noFans = driver.limits.isEmpty
+        return r.text
+    }
+
     func describe(_ mode: FanMode) -> String {
         switch mode {
         case .system: return "macOS"
-        case .fixed(let p): return "fixed \(Int(p))%"
+        case .fixed(let p): return "fixed \(Int(p.isFinite ? min(max(p, 0), 100) : 0))%"
         case .curve(let c): return "curve on \(c.source.inputs.joined(separator: "+")) (\(c.source.aggregate.rawValue))"
         }
     }

@@ -48,7 +48,7 @@ Fans are hardware; Thermal is built to fail towards macOS:
 
 ## Install
 
-Requirements: an Apple Silicon Mac with macOS 14 or later.
+Requirements: an Apple Silicon Mac with macOS 14 or later (CI tests macOS 15 and 26; developed on macOS 27). Macs without fans, such as the MacBook Air, only get temperature monitoring.
 
 **Installer:** download `Thermal-<version>.pkg` from
 [Releases](https://github.com/OtterSoftworks/thermal/releases) and open it. It installs the app,
@@ -109,7 +109,7 @@ Files: config `/Library/Application Support/Thermal/config.json`, log
 - `Thermal.app` is the menu bar app; `fanctl` is the command-line client.
 - `ThermalCore` holds all control logic as pure, unit-tested Swift.
 
-Design notes, measurements and decisions: [docs/DESIGN.md](docs/DESIGN.md).
+Every fanctl command: [docs/fanctl.md](docs/fanctl.md). Design notes, measurements and decisions: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## FAQ
 

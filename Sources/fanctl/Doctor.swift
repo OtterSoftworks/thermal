@@ -32,7 +32,13 @@ func cmdDoctor(_ args: [String]) throws {
         exit(1)
     }
     line(true, "Daemon", "running; profile \(st.profileName)")
+    if let note = ThermalVersion.mismatch(daemon: st.daemonVersion) {
+        line(false, "Version", note)
+    } else {
+        line(true, "Version", "\(ThermalVersion.current) (daemon, fanctl)")
+    }
     if let c = st.conflicts, !c.isEmpty { line(false, "Other fan tools", c.joined(separator: ", ")) }
+    if let notice = st.configNotice { line(false, "Settings", notice) }
 
     if !args.contains("--last") {
         do { try DaemonClient.perform(.runSelfTest) } catch {

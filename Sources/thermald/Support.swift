@@ -22,6 +22,27 @@ enum Log {
     private static func emit(_ level: String, _ s: String) {
         print("\(stamp.string(from: Date())) \(level) \(s)")
     }
+
+    /// launchd appends stdout/stderr to this file (see the LaunchDaemon plist).
+    static let path = "/Library/Logs/Thermal/thermald.log"
+    static let rotateBytes = 2_000_000
+
+    /// Keeps the log small: above `rotateBytes`, the log is copied to thermald.log.1 (replacing
+    /// the previous one) and emptied in place. launchd keeps the file open in append mode, so
+    /// truncating it works where renaming (newsyslog) would leave launchd writing to the old file.
+    static func rotateIfLarge() {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int, size > rotateBytes else { return }
+        let old = path + ".1"
+        try? fm.removeItem(atPath: old)
+        try? fm.copyItem(atPath: path, toPath: old)
+        fflush(stdout)
+        // Only if stdout really is that file (not when run by hand in a terminal).
+        var st = stat(), file = stat()
+        guard fstat(STDOUT_FILENO, &st) == 0, stat(path, &file) == 0, st.st_ino == file.st_ino else { return }
+        ftruncate(STDOUT_FILENO, 0)
+        info("log rotated; the previous part is thermald.log.1")
+    }
 }
 
 // MARK: - Sleep / wake
@@ -75,46 +96,47 @@ final class PowerObserver {
 // MARK: - Config store
 
 enum ConfigStore {
-    static func load() -> ThermalConfig {
+    /// The config to run, and a notice for the user when theirs could not be used.
+    static func load() -> (config: ThermalConfig, notice: String?) {
         let url = ThermalService.configURL
         guard let data = try? Data(contentsOf: url) else {
             Log.info("config: none at \(url.path), using defaults")
-            save(.default)
-            return .default
+            saveLogging(.default)
+            return (.default, nil)
         }
         do {
             let decoded = try ThermalJSON.decoder().decode(ThermalConfig.self, from: data)
             let config = try decoded.validated() // migrates, clamps; throws if unusable
             if config != decoded {
                 Log.info("config: migrated or corrected (version \(config.version))")
-                save(config)
+                saveLogging(config)
             }
-            return config
+            return (config, nil)
         } catch {
-            let backup = url.deletingPathExtension().appendingPathExtension("invalid.json")
-            try? FileManager.default.removeItem(at: backup)
+            // Keep every unusable config (e.g. written by a newer Thermal): timestamped, never overwritten.
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let backup = url.deletingLastPathComponent().appendingPathComponent("config.invalid-\(stamp).json")
             try? FileManager.default.moveItem(at: url, to: backup)
             Log.error("config: unreadable (\(error)); moved to \(backup.lastPathComponent), using defaults")
-            save(.default)
-            return .default
+            saveLogging(.default)
+            return (.default, "Your settings could not be read (made by a newer Thermal, or damaged) and were reset "
+                + "to the defaults. The old file is kept as \(backup.path).")
         }
     }
 
-    static func save(_ config: ThermalConfig) {
+    static func save(_ config: ThermalConfig) throws {
         let url = ThermalService.configURL
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try ThermalJSON.encoder(pretty: true).encode(config).write(to: url, options: .atomic)
-        } catch {
-            Log.error("config: saving failed: \(error)")
-        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ThermalJSON.encoder(pretty: true).encode(config).write(to: url, options: .atomic)
+    }
+
+    private static func saveLogging(_ config: ThermalConfig) {
+        do { try save(config) } catch { Log.error("config: saving failed: \(error)") }
     }
 }
 
-// MARK: - Manual state
+// MARK: - Self-check store
 
-/// Fan pins and hand-switched modifiers, kept across daemon restarts (reinstall, crash) but not
-/// across a reboot, so a forgotten pin does not follow into a new session.
 /// The last self-check, kept so a macOS update (new version or build) triggers a new one.
 enum SelfTestStore {
     static let url = URL(fileURLWithPath: "/Library/Application Support/Thermal/selftest.json")
@@ -158,6 +180,10 @@ enum CrashLoopGuard {
     static func clear() { try? FileManager.default.removeItem(at: url) }
 }
 
+// MARK: - Manual state
+
+/// Fan pins and hand-switched modifiers, kept across daemon restarts (reinstall, crash) but not
+/// across a reboot, so a forgotten pin does not follow into a new session.
 struct ManualState: Codable {
     var bootTime: Double
     var overrides: [Int: FanMode]
@@ -184,16 +210,12 @@ struct ManualState: Codable {
         return s
     }
 
-    func save() {
+    func save() throws {
         if overrides.isEmpty && modifiers.isEmpty {
             try? FileManager.default.removeItem(at: Self.url)
             return
         }
-        do {
-            try ThermalJSON.encoder().encode(self).write(to: Self.url, options: .atomic)
-        } catch {
-            Log.error("manual state: saving failed: \(error)")
-        }
+        try ThermalJSON.encoder().encode(self).write(to: Self.url, options: .atomic)
     }
 }
 

@@ -1,0 +1,241 @@
+{
+  "activeProfile" : "balanced",
+  "modifiers" : [
+    {
+      "addPercent" : 0,
+      "cooldown" : {
+        "maxSeconds" : 0,
+        "minSeconds" : 0,
+        "source" : {
+          "aggregate" : "typical",
+          "inputs" : [
+            "group:cpu",
+            "group:gpu"
+          ]
+        }
+      },
+      "curveOffset" : 0,
+      "id" : "boost",
+      "minPercent" : 100,
+      "name" : "Boost"
+    },
+    {
+      "addPercent" : 0,
+      "cooldown" : {
+        "maxSeconds" : 120,
+        "minSeconds" : 20,
+        "source" : {
+          "aggregate" : "typical",
+          "inputs" : [
+            "group:cpu",
+            "group:gpu"
+          ]
+        },
+        "untilBelowCelsius" : 60
+      },
+      "curveOffset" : 8,
+      "id" : "build",
+      "minPercent" : 25,
+      "name" : "Build"
+    },
+    {
+      "addPercent" : 0,
+      "cooldown" : {
+        "maxSeconds" : 90,
+        "minSeconds" : 15,
+        "source" : {
+          "aggregate" : "typical",
+          "inputs" : [
+            "group:cpu",
+            "group:gpu"
+          ]
+        },
+        "untilBelowCelsius" : 60
+      },
+      "curveOffset" : 5,
+      "id" : "heavy",
+      "minPercent" : 20,
+      "name" : "Heavy work"
+    },
+    {
+      "addPercent" : 0,
+      "cooldown" : {
+        "maxSeconds" : 0,
+        "minSeconds" : 0,
+        "source" : {
+          "aggregate" : "typical",
+          "inputs" : [
+            "group:cpu",
+            "group:gpu"
+          ]
+        }
+      },
+      "curveOffset" : 0,
+      "id" : "call",
+      "maxPercent" : 30,
+      "minPercent" : 0,
+      "name" : "Call"
+    }
+  ],
+  "profiles" : [
+    {
+      "fans" : [
+        {
+          "type" : "system"
+        }
+      ],
+      "id" : "apple",
+      "name" : "Apple Auto",
+      "symbol" : "apple.logo"
+    },
+    {
+      "fans" : [
+        {
+          "curve" : {
+            "below" : "system",
+            "hysteresis" : 3,
+            "points" : [
+              {
+                "celsius" : 70,
+                "percent" : 0
+              },
+              {
+                "celsius" : 80,
+                "percent" : 20
+              },
+              {
+                "celsius" : 90,
+                "percent" : 55
+              },
+              {
+                "celsius" : 97,
+                "percent" : 100
+              }
+            ],
+            "rampDownPercentPerSecond" : 2,
+            "rampUpPercentPerSecond" : 20,
+            "smoothingSeconds" : 8,
+            "source" : {
+              "aggregate" : "typical",
+              "inputs" : [
+                "group:cpu",
+                "group:gpu"
+              ]
+            }
+          },
+          "type" : "curve"
+        }
+      ],
+      "id" : "silent",
+      "name" : "Silent",
+      "symbol" : "moon.fill"
+    },
+    {
+      "fans" : [
+        {
+          "curve" : {
+            "below" : "system",
+            "hysteresis" : 3,
+            "points" : [
+              {
+                "celsius" : 60,
+                "percent" : 0
+              },
+              {
+                "celsius" : 70,
+                "percent" : 25
+              },
+              {
+                "celsius" : 85,
+                "percent" : 65
+              },
+              {
+                "celsius" : 95,
+                "percent" : 100
+              }
+            ],
+            "rampDownPercentPerSecond" : 3,
+            "rampUpPercentPerSecond" : 20,
+            "smoothingSeconds" : 4,
+            "source" : {
+              "aggregate" : "typical",
+              "inputs" : [
+                "group:cpu",
+                "group:gpu"
+              ]
+            }
+          },
+          "type" : "curve"
+        }
+      ],
+      "id" : "balanced",
+      "name" : "Balanced",
+      "symbol" : "circle.lefthalf.filled"
+    },
+    {
+      "fans" : [
+        {
+          "curve" : {
+            "below" : "minimum",
+            "hysteresis" : 3,
+            "points" : [
+              {
+                "celsius" : 50,
+                "percent" : 10
+              },
+              {
+                "celsius" : 62,
+                "percent" : 40
+              },
+              {
+                "celsius" : 75,
+                "percent" : 80
+              },
+              {
+                "celsius" : 85,
+                "percent" : 100
+              }
+            ],
+            "rampDownPercentPerSecond" : 3,
+            "rampUpPercentPerSecond" : 30,
+            "smoothingSeconds" : 4,
+            "source" : {
+              "aggregate" : "typical",
+              "inputs" : [
+                "group:cpu",
+                "group:gpu"
+              ]
+            }
+          },
+          "type" : "curve"
+        }
+      ],
+      "id" : "performance",
+      "name" : "Performance",
+      "symbol" : "bolt.fill"
+    },
+    {
+      "fans" : [
+        {
+          "percent" : 100,
+          "type" : "fixed"
+        }
+      ],
+      "id" : "max",
+      "name" : "Max",
+      "symbol" : "wind"
+    }
+  ],
+  "safety" : {
+    "releaseCelsius" : 90,
+    "source" : {
+      "aggregate" : "max",
+      "inputs" : [
+        "group:cpu",
+        "group:gpu"
+      ]
+    },
+    "triggerCelsius" : 100
+  },
+  "version" : 3
+}

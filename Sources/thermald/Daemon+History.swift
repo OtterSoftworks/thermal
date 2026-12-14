@@ -51,11 +51,17 @@ extension Daemon {
     }
 
     func historyData(seconds: Double, maxPoints: Int) -> Data? {
-        let since = MonotonicClock.now - min(max(seconds, 60), HistoryStore.span)
+        let seconds = seconds.isFinite ? min(max(seconds, 60), HistoryStore.span) : HistoryStore.span
+        let maxPoints = min(max(maxPoints, 10), 2000)
+        let tick = last?.now ?? 0
+        if let c = historyCache, c.tick == tick, c.seconds == seconds, c.maxPoints == maxPoints { return c.data }
+        let since = MonotonicClock.now - seconds
         var h = history
         h.flush() // include the bucket in progress
-        let samples = h.query(since: since, maxPoints: min(max(maxPoints, 10), 2000))
+        let samples = h.query(since: since, maxPoints: maxPoints)
         let reply = HistoryReply(samples: samples, events: h.events(since: since), summary: HistorySummary(samples))
-        return try? ThermalJSON.encoder().encode(reply)
+        guard let data = try? ThermalJSON.encoder().encode(reply) else { return nil }
+        historyCache = (tick, seconds, maxPoints, data)
+        return data
     }
 }

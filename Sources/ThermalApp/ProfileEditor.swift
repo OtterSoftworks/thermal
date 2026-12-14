@@ -461,7 +461,7 @@ struct FanModeEditor: View {
 
                 switch mode {
                 case .system:
-                    Text("macOS controls this fan: off at idle, ramping late (Apple kept the fans off up to ~69 °C under full load on this Mac).")
+                    Text("macOS controls this fan: usually off at idle and ramping up late, only once the Mac is quite warm.")
                         .font(.callout).foregroundStyle(.secondary)
                 case .fixed(let p):
                     HStack {
@@ -523,7 +523,7 @@ struct CurveEditor: View {
                 HStack(spacing: 6) {
                     Rectangle().fill(Color.orange).frame(width: 18, height: 2)
                     Text("Effective curve \(overlay.label)").font(.caption).foregroundStyle(.orange)
-                    Text(OverlayText.describe(overlay.effect)).font(.caption).foregroundStyle(.secondary)
+                    Text(OverlayText.describe(overlay.effect, delta: { model.tempDelta($0) })).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Text("Drag points to change the curve. Click empty space to add a point; right-click a point to remove it.")
@@ -566,7 +566,8 @@ struct CurveEditor: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                     numberRow("Smoothing", value: $curve.smoothingSeconds, range: 0...30, step: 1, unit: "s",
                               help: "Averages the input over this time; higher ignores short spikes.")
-                    numberRow("Hysteresis", value: $curve.hysteresis, range: 0...10, step: 0.5, unit: "°C",
+                    numberRow("Hysteresis", value: $curve.hysteresis, range: 0...10, step: 0.5, unit: model.tempUnit,
+                              display: { model.tempDelta($0, decimals: 1) },
                               help: "Temperature must drop this much before the fans slow down; stops hunting.")
                     numberRow("Ramp up", value: $curve.rampUpPercentPerSecond, range: 1...100, step: 1, unit: "%/s",
                               help: "How fast fans may speed up.")
@@ -588,7 +589,7 @@ struct CurveEditor: View {
         curve.points.enumerated().map { ($0.offset, $0.element) }.sorted { $0.point.celsius < $1.point.celsius }
     }
 
-    private func display(_ c: Double) -> Double { model.useFahrenheit ? c * 9 / 5 + 32 : c }
+    private func display(_ c: Double) -> Double { model.displayTemp(c) }
     private func celsius(fromDisplay v: Double) -> Double { model.useFahrenheit ? (v - 32) * 5 / 9 : v }
 
     private var chart: some View {
@@ -644,8 +645,11 @@ struct CurveEditor: View {
         }
         .chartXScale(domain: lo...hi)
         .chartYScale(domain: 0...100)
-        .chartXAxisLabel(model.useFahrenheit ? "°F" : "°C")
+        .chartXAxisLabel(model.tempUnit)
         .chartYAxisLabel("fan % of range")
+        .accessibilityLabel("Fan curve")
+        .accessibilityValue(pts.map { "\(model.temp($0.point.celsius)) to \(Int($0.point.percent)) %" }.joined(separator: ", ")
+            + ". Edit the points in the Points list below.")
         .chartOverlay { proxy in
             GeometryReader { geo in
                 // Live marker in its own view: only it redraws on each status update.
@@ -729,25 +733,30 @@ struct CurveEditor: View {
     private var pointTable: some View {
         DisclosureGroup("Points") {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(sortedPoints, id: \.index) { item in
+                ForEach(Array(sortedPoints.enumerated()), id: \.element.index) { n, item in
                     HStack {
                         Stepper(value: Binding(get: { item.point.celsius },
                                                set: { movePoint(item.index, celsius: $0, percent: item.point.percent) }),
                                 in: Self.tempRange, step: 1) {
                             Text(model.temp(item.point.celsius)).monospacedDigit().frame(width: 60, alignment: .trailing)
                         }
+                        .accessibilityLabel("Point \(n + 1) temperature")
+                        .accessibilityValue(model.temp(item.point.celsius))
                         Image(systemName: "arrow.right").foregroundStyle(.tertiary)
                         Stepper(value: Binding(get: { item.point.percent },
                                                set: { movePoint(item.index, celsius: item.point.celsius, percent: $0) }),
                                 in: 0...100, step: 5) {
                             Text("\(Int(item.point.percent)) %").monospacedDigit().frame(width: 48, alignment: .trailing)
                         }
+                        .accessibilityLabel("Point \(n + 1) fan speed")
+                        .accessibilityValue("\(Int(item.point.percent)) %")
                         if let r = model.fanRanges[fanIndex] {
                             Text("≈ \(Int(rpm(forPercent: item.point.percent, min: r.lowerBound, max: r.upperBound))) rpm")
                                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         }
                         Spacer()
                         Button { removePoint(item.index) } label: { Image(systemName: "minus.circle") }
+                            .accessibilityLabel("Remove point \(n + 1)")
                             .buttonStyle(.borderless).disabled(curve.points.count <= 2)
                     }
                 }
@@ -757,11 +766,11 @@ struct CurveEditor: View {
     }
 
     private func numberRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
-                           unit: String, help: String) -> some View {
+                           unit: String, display: ((Double) -> String)? = nil, help: String) -> some View {
         GridRow {
             Text(title)
             Stepper(value: value, in: range, step: step) {
-                Text("\(value.wrappedValue.formatted(.number.precision(.fractionLength(0...1)))) \(unit)")
+                Text(display?(value.wrappedValue) ?? "\(value.wrappedValue.formatted(.number.precision(.fractionLength(0...1)))) \(unit)")
                     .monospacedDigit().frame(width: 64, alignment: .trailing)
             }
             Text(help).font(.caption).foregroundStyle(.secondary)
@@ -771,9 +780,9 @@ struct CurveEditor: View {
 
 enum OverlayText {
     /// "shifted 8 °C earlier · at least 25 % · capped at 30 %".
-    static func describe(_ e: ModifierEffect) -> String {
+    static func describe(_ e: ModifierEffect, delta: (Double) -> String) -> String {
         var parts: [String] = []
-        if e.curveOffset > 0 { parts.append("shifted \(Int(e.curveOffset)) °C earlier") }
+        if e.curveOffset > 0 { parts.append("shifted \(delta(e.curveOffset)) earlier") }
         if e.addPercent > 0 { parts.append("raised \(Int(e.addPercent)) %") }
         if e.minPercent > 0 { parts.append("at least \(Int(e.minPercent)) %") }
         if let cap = e.maxPercent { parts.append("capped at \(Int(cap)) %") }

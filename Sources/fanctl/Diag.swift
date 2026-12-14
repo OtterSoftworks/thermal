@@ -2,7 +2,7 @@ import Foundation
 import SMCKit
 import ThermalCore
 
-// `fanctl diag …`: direct SMC diagnostics (no daemon). Phase 0 tooling.
+// `fanctl diag …`: direct SMC diagnostics and experiments (no daemon). See docs/fanctl.md.
 
 nonisolated(unsafe) var interrupted: sig_atomic_t = 0
 
@@ -317,6 +317,7 @@ func diagUsage() -> Never {
       diag test FAN RPM [SECONDS] [--unlock]   Hold one fan, then restore (root)
       diag handoff                    Multi-fan / release / 0 RPM experiment (root)
       diag auto                       Hand all fans back to macOS (root)
+      diag bench | aggr [SECONDS] | procbench   Timing of SMC reads, aggregates, process scan
     """)
     exit(2)
 }

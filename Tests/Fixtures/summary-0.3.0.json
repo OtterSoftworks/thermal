@@ -1,0 +1,8 @@
+{
+  "boosting" : false,
+  "daemonVersion" : "0.3.0",
+  "emergency" : false,
+  "hotspot" : 71.5,
+  "maxRPM" : 2500,
+  "profileID" : "balanced"
+}

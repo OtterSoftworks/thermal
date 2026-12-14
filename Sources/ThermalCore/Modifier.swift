@@ -100,12 +100,31 @@ public struct ModifierEffect: Equatable, Sendable {
         return apply(to: curve.percent(at: t))
     }
 
-    /// Applies the effect to a curve/fixed output percentage (before ramp limiting).
+    /// Applies the effect to a curve/fixed output percentage (before ramp limiting). A floor
+    /// beats a cap: raising the fans is the safe direction (Boost during a call is 100 %).
     public func apply(to percent: Double) -> Double {
-        var p = Swift.max(percent + addPercent, minPercent)
+        var p = percent + addPercent
         if let cap = maxPercent { p = Swift.min(p, cap) }
+        p = Swift.max(p, minPercent)
         return Swift.min(Swift.max(p, 0), 100)
     }
+
+    /// Caps give way as the temperature nears the emergency trigger: from `capLiftMargin`
+    /// below it the cap rises linearly, and 2 °C below the trigger it is gone. Without this a
+    /// cap would hold until the emergency and then cycle between 100 % and the cap.
+    public func liftingCap(at temperature: Double?, safety: Safety) -> ModifierEffect {
+        guard let cap = maxPercent, let t = temperature else { return self }
+        let start = safety.triggerCelsius - Self.capLiftMargin
+        guard t > start else { return self }
+        let fraction = Swift.min(1, (t - start) / (Self.capLiftMargin - 2))
+        var e = self
+        e.maxPercent = fraction >= 1 ? nil : cap + (100 - cap) * fraction
+        return e
+    }
+
+    public static let capLiftMargin = 10.0
+    /// Lowest cap a modifier may set (validation clamps to it).
+    public static let minimumCap = 20.0
 }
 
 /// Tracks which modifiers are active or cooling down, tick by tick.

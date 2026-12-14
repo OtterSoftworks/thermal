@@ -38,7 +38,7 @@ Non-goals for v1: Intel Macs, Windows/Boot Camp, GPU vendor tools, cloud sync.
 - `Ftst` exists (ui8, 0). `F{n}Tg`/`F{n}Md` have attribute 0xd4/0xd0, which means writable.
 - The SMC has 3464 keys and roughly 100 `T*` temperature keys (flt), e.g. `TPD*`/`TRD*` near the CPU and `TB*T` for the battery.
 - HID sensors: `PMU tdie1…14` (die), `gas gauge battery`, `NAND CH0 temp`. `PMU tdev*` returns garbage (−9200 °C) and must be filtered out.
-- **Write sequence: verified 2026-12-10** (`fanctl test 0 3000 10`):
+- **Write sequence: verified 2026-12-10** (`fanctl diag test 0 3000 10`):
   - In mode 3, a direct `F0Md=1` is rejected with 0x82. `Ftst=1` is required.
   - After `Ftst=1`, `F0Md=1` was accepted on retry 50, **8.2 s after unlock**: the 3 s wait plus about 5 s of 100 ms retries.
   - It held 3000 RPM within ±60 RPM (actual 2953–3069) for 10 s, and thermalmonitord did not override it once.

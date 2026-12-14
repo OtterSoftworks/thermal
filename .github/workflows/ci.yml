@@ -10,10 +10,17 @@ permissions:
 
 jobs:
   build-test:
-    # Apple Silicon runner with Xcode 26 (Swift 6.2+, Swift Testing).
-    runs-on: macos-26
+    # Apple Silicon runners: the newest macOS and the oldest hosted one with Swift 6 (macOS 15,
+    # Xcode 16). Thermal targets macOS 14+; there is no hosted macOS 14 runner with Swift 6.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Toolchain
         run: swift --version
       - name: Build (release)
@@ -21,6 +28,7 @@ jobs:
       - name: Test
         run: swift test
       - name: Package (unsigned)
+        if: matrix.os == 'macos-26'
         run: Scripts/make-pkg.sh
 
   sanitizers:
@@ -31,14 +39,18 @@ jobs:
       matrix:
         sanitizer: [address, thread]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test with ${{ matrix.sanitizer }} sanitizer
         run: swift test --sanitize=${{ matrix.sanitizer }}
 
   lint:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install linters
         run: brew install swiftformat swiftlint shellcheck actionlint
       - name: Lint

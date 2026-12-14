@@ -164,6 +164,12 @@ public final class SMC {
         csmc_crash_guard_install(conn, codes, sizes, Int32(codes.count))
     }
 
+    /// Zero a key on a best-effort basis, ignoring errors (missing key, wrong size).
+    public func zero(_ key: String) {
+        guard let info = try? keyInfo(key) else { return }
+        try? write(key, bytes: [UInt8](repeating: 0, count: info.size))
+    }
+
     public func write(_ key: String, bytes: [UInt8]) throws {
         let info = try keyInfo(key)
         guard bytes.count == info.size else { throw SMCError.sizeMismatch(key: key, expected: info.size, got: bytes.count) }
@@ -227,3 +233,22 @@ public enum HIDThermal {
         }
     }
 }
+
+/// Hang protection for the daemon (see `csmc_watchdog_start`): uses the crash guard's keys.
+public enum Watchdog {
+    public static func start(timeout seconds: Double) { csmc_watchdog_start(seconds) }
+    public static func beat() { csmc_watchdog_beat() }
+    public static func pause(_ paused: Bool) { csmc_watchdog_pause(paused) }
+}
+
+/// The SMC operations fan control needs: implemented by `SMC`, and by a fake in tests.
+public protocol FanSMC: AnyObject {
+    func exists(_ key: String) -> Bool
+    func readDouble(_ key: String) throws -> Double
+    func write(_ key: String, value: Double) throws
+    /// Best effort, errors ignored.
+    func zero(_ key: String)
+    func installCrashGuard(zeroing keys: [String])
+}
+
+extension SMC: FanSMC {}

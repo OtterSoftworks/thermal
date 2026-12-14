@@ -121,6 +121,19 @@ public struct WorkloadDetector: Sendable {
         rules.filter(\.enabled).map(\.minCPUPercent).min() ?? .infinity
     }
 
+    /// A process name as shown in logs, status and terminals: any local user picks their
+    /// processes' names, so control and formatting characters (newlines, escape sequences,
+    /// bidi overrides) are replaced and the length is capped.
+    public static func displayName(_ name: String) -> String {
+        let cleaned = String(String.UnicodeScalarView(name.unicodeScalars.map { s in
+            switch s.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return "?"
+            default: return s
+            }
+        }))
+        return cleaned.count > 64 ? String(cleaned.prefix(63)) + "…" : cleaned
+    }
+
     /// The kernel keeps 32 characters of a process name (2 × MAXCOMLEN); compare on that.
     static func key(_ name: String) -> String { String(name.lowercased().prefix(32)) }
 
@@ -301,7 +314,7 @@ public struct WorkloadDetector: Sendable {
         for pid in pids {
             let c = cpu[pid] ?? 0
             total += c
-            let name = byPID[pid]?.name ?? "?"
+            let name = Self.displayName(byPID[pid]?.name ?? "?")
             perName[name, default: (0, 0)].count += 1
             perName[name, default: (0, 0)].cpu += c
         }

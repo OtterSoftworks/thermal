@@ -1,0 +1,50 @@
+{
+  "daemonVersion" : "0.3.0",
+  "emergency" : false,
+  "fans" : [
+    {
+      "actualRPM" : 2400,
+      "control" : "manual",
+      "index" : 0,
+      "maxRPM" : 5800,
+      "minRPM" : 1200,
+      "name" : "Left fan",
+      "source" : "curve",
+      "targetRPM" : 2400
+    },
+    {
+      "actualRPM" : 2500,
+      "control" : "manual",
+      "index" : 1,
+      "maxRPM" : 5800,
+      "minRPM" : 1200,
+      "name" : "Right fan",
+      "source" : "pinned 40 %",
+      "targetRPM" : 2500
+    }
+  ],
+  "groups" : {
+
+  },
+  "hotspot" : 71.5,
+  "modifiers" : [
+    {
+      "id" : "build",
+      "name" : "Build",
+      "phase" : "active"
+    }
+  ],
+  "overrides" : {
+    "1" : {
+      "percent" : 40,
+      "type" : "fixed"
+    }
+  },
+  "profileID" : "balanced",
+  "profileName" : "Balanced",
+  "reason" : "Balanced + Build",
+  "sensors" : [
+
+  ],
+  "time" : "2025-12-09T19:06:40Z"
+}

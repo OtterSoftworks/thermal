@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.3.0 (unreleased)
 
 First public release.
 
@@ -23,3 +23,8 @@ First public release.
 - **`fanctl doctor`**: a self-check that also runs by itself after each macOS update.
 - **`fanctl bench`**: the same CPU load under Apple Auto and a Thermal profile, compared.
 - Warns when another fan tool is running or overwriting fan speeds.
+- Macs without fans (MacBook Air) get temperature monitoring only.
+- The app, `fanctl` and the daemon check that they are the same version.
+- °C or °F everywhere (the default follows the region); VoiceOver labels throughout.
+- Settings that can't be read are kept as a timestamped backup, and the reset is reported.
+- Every `fanctl` command is documented in [docs/fanctl.md](docs/fanctl.md).

@@ -204,3 +204,13 @@ import Testing
         #expect(BuiltIn.workloads.allSatisfy { r in c.effectiveWorkloads.contains { $0.id == r.id } }) // built-ins kept
     }
 }
+
+@Suite struct ProcessNameTests {
+    @Test func controlAndFormatCharactersAreReplaced() {
+        #expect(WorkloadDetector.displayName("cargo") == "cargo")
+        #expect(WorkloadDetector.displayName("evil\nINFO fake line") == "evil?INFO fake line")
+        #expect(WorkloadDetector.displayName("x\u{1B}[31mred") == "x?[31mred")
+        #expect(WorkloadDetector.displayName("a\u{202E}b") == "a?b") // right-to-left override
+        #expect(WorkloadDetector.displayName(String(repeating: "a", count: 100)).count == 64)
+    }
+}
