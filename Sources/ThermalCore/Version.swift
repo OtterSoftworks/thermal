@@ -1,3 +1,7 @@
+// Thermal: fan control for Apple Silicon Macs
+// SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /// Thermal's version, shared by the daemon, fanctl and the app so they can tell when they don't
 /// match (e.g. only the app was rebuilt). Kept equal to the VERSION file by a test.
 public enum ThermalVersion {

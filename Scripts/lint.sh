@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Lints everything, like `cargo fmt --check && cargo clippy`:
 #   SwiftFormat (formatting, .swiftformat), SwiftLint (.swiftlint.yml),
 #   ShellCheck for the scripts and actionlint for the GitHub workflows.
@@ -40,6 +44,15 @@ swiftformat . --lint --quiet || status=1
 step "swiftlint"
 # Warnings (size and complexity hot spots) are shown; errors fail.
 swiftlint lint --quiet || status=1
+
+step "license headers"
+# Every tracked source file carries the SPDX header (see README, License).
+missing=$(git ls-files '*.swift' '*.c' '*.h' '*.sh' 'Scripts/pkg/*install' | xargs grep -L "SPDX-License-Identifier: GPL-3.0-or-later" || true)
+if [[ -n $missing ]]; then
+    echo "missing the SPDX license header:" >&2
+    echo "$missing" >&2
+    status=1
+fi
 
 if command -v shellcheck >/dev/null; then
     step "shellcheck"

@@ -1,3 +1,7 @@
+// Thermal: fan control for Apple Silicon Macs
+// SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 
 /// Everything the app can be told to do from outside: thermal:// URLs (Shortcuts "Open URL",

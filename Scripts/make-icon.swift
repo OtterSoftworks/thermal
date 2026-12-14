@@ -1,3 +1,7 @@
+// Thermal: fan control for Apple Silicon Macs
+// SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Draws Thermal's app icon (a fan on a cool-to-warm gradient) and writes Assets/AppIcon.icns.
 // Run: swift Scripts/make-icon.swift   (needs iconutil, part of macOS)
 import AppKit

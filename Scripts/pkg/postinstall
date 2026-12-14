@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 set -e
 LABEL=nl.ottersoftware.thermal.daemon
 install -d -m 755 /Library/Logs/Thermal

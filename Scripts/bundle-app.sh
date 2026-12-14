@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the menu bar app and assembles dist/Thermal.app. No sudo needed.
 # Usage: Scripts/bundle-app.sh [--install]   (--install copies it to /Applications and launches it)
 # Signing: ad-hoc by default; set SIGN_IDENTITY="Developer ID Application: …" for a release
@@ -32,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>NSHumanReadableCopyright</key><string>© OtterSoftware. GPL-3.0. Fan control for Apple Silicon Macs.</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 Joris Neuteboom, OtterSoftware. GPL-3.0-or-later. Fan control for Apple Silicon Macs.</string>
     <key>CFBundleURLTypes</key>
     <array><dict>
         <key>CFBundleURLName</key><string>$ID</string>

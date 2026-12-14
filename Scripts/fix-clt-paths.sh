@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Silences SwiftPM's "ld: warning: search path '…/CommandLineTools/Developer/…' not found"
 # on Macs with only the Command Line Tools (no Xcode).
 #

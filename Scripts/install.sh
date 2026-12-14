@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds thermald + fanctl + Thermal.app; installs the daemon as a LaunchDaemon (asks for sudo),
 # fanctl to /usr/local/bin and the menu bar app to /Applications (then launches it).
 # Run as your normal user: the build must not run as root. App-only updates: Scripts/bundle-app.sh --install

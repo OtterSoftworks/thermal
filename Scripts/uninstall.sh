@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Stops thermald (it hands the fans back to macOS on exit) and removes it, fanctl and Thermal.app.
 # Installed from the .pkg as `thermal-uninstall`. Run as yourself (it asks for your password).
 # --purge also removes the config, history and logs in /Library and your app preferences.

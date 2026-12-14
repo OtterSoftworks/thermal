@@ -1,4 +1,8 @@
 #!/bin/bash
+# Thermal: fan control for Apple Silicon Macs
+# SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds a release installer: dist/Thermal-<version>.pkg with the menu bar app, the daemon and
 # its LaunchDaemon plist, fanctl and thermal-uninstall. No sudo needed.
 #

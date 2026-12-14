@@ -1,3 +1,7 @@
+// Thermal: fan control for Apple Silicon Macs
+// SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import CSMC
 import Foundation
 import SMCKit
