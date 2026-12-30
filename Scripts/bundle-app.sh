@@ -3,7 +3,8 @@
 # SPDX-FileCopyrightText: 2026 Joris Neuteboom, OtterSoftware
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds the menu bar app and assembles dist/Thermal.app. No sudo needed.
+# Builds the menu bar app and assembles dist/Thermal.app. Building needs no sudo; --install asks
+# for it only to replace a copy you don't own (from the .pkg) or if you can't write /Applications.
 # Usage: Scripts/bundle-app.sh [--install]   (--install copies it to /Applications and launches it)
 # Signing: ad-hoc by default; set SIGN_IDENTITY="Developer ID Application: …" for a release
 # signature (hardened runtime + timestamp, as notarization requires).
@@ -55,9 +56,18 @@ fi
 echo "Built $APP"
 
 if [[ ${1:-} == --install ]]; then
+    DEST=/Applications/Thermal.app
+    run() { "$@"; }
+    [[ -w /Applications ]] || run() { sudo "$@"; }
+    # Remove the old copy before closing the running app: if that fails, it keeps running.
+    if [[ -e $DEST && ! -O $DEST ]]; then
+        echo "$DEST belongs to another user (installed by the .pkg?); removing it needs sudo"
+        sudo rm -rf "$DEST"
+    else
+        run rm -rf "$DEST"
+    fi
     pkill -x Thermal 2>/dev/null || true
-    rm -rf /Applications/Thermal.app
-    ditto "$APP" /Applications/Thermal.app
-    open /Applications/Thermal.app
-    echo "Installed /Applications/Thermal.app"
+    run ditto "$APP" "$DEST"
+    open "$DEST"
+    echo "Installed $DEST"
 fi

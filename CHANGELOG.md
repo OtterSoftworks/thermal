@@ -4,6 +4,7 @@
 
 - Fixed false "Another fan tool is active" warnings: Thermal could mistake its own previous fan
   target, still read back just after a change, for another program's.
+- `Scripts/install.sh` can replace an app that was installed by the `.pkg` (owned by root).
 
 ## 0.3.0 (2026-12-14)
 
