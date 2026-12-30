@@ -189,4 +189,32 @@ final class FakeSMC: FanSMC {
         }
         #expect(d.overwrittenRecently)
     }
+
+    @Test func ownPreviousTargetReadBackIsNotAnotherWriter() throws {
+        let d = try driver()
+        hold(d)
+        for step in 1...6 {
+            let previous = smc.keys["F0Tg"]
+            _ = d.apply([.percent(50 + Double(step) * 5), .percent(50)])
+            #expect(smc.keys["F0Tg"] != previous)
+            smc.keys["F0Tg"] = previous // the SMC still returns the target before this write
+            smc.now += 0.1
+        }
+        #expect(!d.overwrittenRecently)
+    }
+
+    @Test func oldOwnTargetWrittenBackLaterIsAnotherWriter() throws {
+        let d = try driver()
+        hold(d)
+        _ = d.apply([.percent(50), .percent(50)])
+        let old = smc.keys["F0Tg"]
+        _ = d.apply([.percent(80), .percent(50)])
+        smc.now += 10
+        for _ in 0..<3 {
+            smc.keys["F0Tg"] = old // too late to be read-back lag
+            smc.now += 1
+            _ = d.apply([.percent(80), .percent(50)])
+        }
+        #expect(d.overwrittenRecently)
+    }
 }

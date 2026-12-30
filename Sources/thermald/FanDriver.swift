@@ -40,6 +40,10 @@ final class FanDriver {
     /// When we wrote Ftst=1 for the current unlock attempt.
     private(set) var unlockStartedAt: Date?
     private var lastWritten: [Int: Double] = [:]
+    /// Our own earlier targets per fan and when each was replaced. The SMC can still return one
+    /// just after a write; that is not another program (see `isOwnStaleTarget`).
+    private var replacedTargets: [Int: [(value: Double, at: Double)]] = [:]
+    private var lagLogged = false
     /// Whether we may have left Ftst set. Tracked in memory so the idle path costs no SMC reads;
     /// `releaseAll` (run at startup) establishes the real state.
     private var ftstMaybeSet = true
@@ -146,7 +150,7 @@ final class FanDriver {
         for i in held where (try? smc.readDouble(modeKeys[i])) != 1 {
             Log.notice("fan \(i) left manual mode (mode \(read(i).mode.map(String.init) ?? "?")); re-acquiring")
             held.remove(i)
-            lastWritten[i] = nil
+            forgetTargets(i)
         }
 
         var pending = false
@@ -164,13 +168,11 @@ final class FanDriver {
                 continue // unchanged, and nobody overwrote it
             }
             if let last = lastWritten[i], let current, abs(current - last) >= 1 {
-                let now = clock()
-                overwrites = overwrites.filter { now - $0 < 120 } + [now]
-                if overwrites.count == 3 { Log.notice("fan \(i): target overwritten by another program (\(Int(current)) instead of \(Int(last)))") }
+                noteMismatch(fan: i, current: current, last: last)
             }
             do {
                 try smc.write("F\(i)Tg", value: target)
-                lastWritten[i] = target
+                recordTarget(target, fan: i)
                 writeFailures[i] = nil
             } catch {
                 Log.error("fan \(i): writing target \(Int(target)) failed: \(error)")
@@ -187,19 +189,58 @@ final class FanDriver {
         return pending
     }
 
+    /// How long after being replaced one of our targets may still be read back.
+    static let readBackLag: Double = 3
+
+    private func recordTarget(_ target: Double, fan i: Int) {
+        let now = clock()
+        if let last = lastWritten[i], last != target {
+            replacedTargets[i] = replacedTargets[i, default: []].filter { now - $0.at < Self.readBackLag } + [(last, now)]
+        }
+        lastWritten[i] = target
+    }
+
+    private func forgetTargets(_ i: Int) {
+        lastWritten[i] = nil
+        replacedTargets[i] = nil
+    }
+
+    private func isOwnStaleTarget(_ value: Double, fan i: Int, now: Double) -> Bool {
+        replacedTargets[i, default: []].contains { now - $0.at < Self.readBackLag && abs($0.value - value) < 1 }
+    }
+
+    /// The target read back is not the one we wrote last: our own previous one, or another writer.
+    private func noteMismatch(fan i: Int, current: Double, last: Double) {
+        let now = clock()
+        if isOwnStaleTarget(current, fan: i, now: now) {
+            if !lagLogged {
+                lagLogged = true
+                Log.info("fan \(i): target read-back lags (\(Int(current)), our previous target, instead of \(Int(last))); ignored")
+            }
+            return
+        }
+        overwrites = overwrites.filter { now - $0 < 120 } + [now]
+        if overwrites.count == 3 {
+            let previous = replacedTargets[i]?.last.map { "\(Int($0.value))" } ?? "none"
+            Log.notice("fan \(i): target overwritten by another program (\(Int(current)) instead of \(Int(last)); our previous target: \(previous))")
+        }
+    }
+
     /// Tries to put fan `i` into manual mode. Returns true once it is held.
     private func acquire(_ i: Int) -> Bool {
         let key = modeKeys[i]
         if let until = unlockBlockedUntil, date < until { return false }
         if (try? smc.write(key, value: 1)) != nil, (try? smc.readDouble(key)) == 1 {
             // Never leave a manual fan on a stale target (a Tg of 0 from the last release locks it).
-            try? smc.write("F\(i)Tg", value: limits[i].min)
+            forgetTargets(i)
+            if (try? smc.write("F\(i)Tg", value: limits[i].min)) != nil {
+                replacedTargets[i] = [(limits[i].min, clock())] // the real target follows right away
+            }
             unlockFailures = 0
             unlockBackoff = 180
             let waited = unlockStartedAt.map { String(format: " (%.1f s after unlock)", date.timeIntervalSince($0)) } ?? ""
             Log.info("fan \(i) under manual control\(waited)")
             held.insert(i)
-            lastWritten[i] = nil
             return true
         }
         guard hasFtst else { return false }
@@ -252,7 +293,7 @@ final class FanDriver {
             do { try smc.write("F\(i)Tg", value: 0) } catch { Log.error("fan \(i): reset target failed: \(error)") }
         }
         held.remove(i)
-        lastWritten[i] = nil
+        forgetTargets(i)
         Log.info("fan \(i) returned to macOS")
     }
 
